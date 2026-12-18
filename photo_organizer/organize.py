@@ -1,0 +1,140 @@
+"""Copy or move photos into date or person folders. Never overwrites, never deletes on failure."""
+from __future__ import annotations
+
+import os
+import shutil
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, Optional
+
+PATTERNS = {
+    "year_month": ("연도\\연-월  (2024\\2024-05)", lambda d: os.path.join(d[:4], d[:7])),
+    "year_mm": ("연도\\월  (2024\\05)", lambda d: os.path.join(d[:4], d[5:7])),
+    "year_day": ("연도\\연-월-일  (2024\\2024-05-17)", lambda d: os.path.join(d[:4], d[:10])),
+    "month": ("연-월  (2024-05)", lambda d: d[:7]),
+    "flat": ("한 폴더에 모두", lambda d: ""),
+}
+
+
+@dataclass
+class Item:
+    photo_id: int
+    src: str
+    dst: str
+
+
+@dataclass
+class Result:
+    done: list[Item] = field(default_factory=list)
+    skipped: list[tuple[Item, str]] = field(default_factory=list)
+    failed: list[tuple[Item, str]] = field(default_factory=list)
+
+
+def safe_folder_name(name: str) -> str:
+    bad = '<>:"/\\|?*'
+    cleaned = "".join("_" if ch in bad or ord(ch) < 32 else ch for ch in name).strip().rstrip(".")
+    return cleaned or "이름없음"
+
+
+class _Namer:
+    """Pick destination names that exist neither on disk nor earlier in the same plan."""
+
+    def __init__(self):
+        self.reserved: set[str] = set()
+
+    def pick(self, folder: str, filename: str) -> str:
+        stem, ext = os.path.splitext(filename)
+        cand = os.path.join(folder, filename)
+        n = 1
+        while os.path.normcase(cand) in self.reserved or os.path.exists(cand):
+            cand = os.path.join(folder, f"{stem}_{n}{ext}")
+            n += 1
+        self.reserved.add(os.path.normcase(cand))
+        return cand
+
+
+def plan_by_date(photos: Iterable, target: str, pattern: str = "year_month") -> list[Item]:
+    make = PATTERNS[pattern][1]
+    namer = _Namer()
+    items = []
+    for p in photos:
+        date = (p.taken_at or "0000-00-00")[:10]
+        folder = os.path.join(target, make(date))
+        if os.path.normcase(os.path.dirname(os.path.abspath(p.path))) == os.path.normcase(os.path.abspath(folder)):
+            continue  # already in place
+        items.append(Item(p.id, p.path, namer.pick(folder, p.filename)))
+    return items
+
+
+def plan_by_person(photos_by_person: dict[str, list], target: str) -> list[Item]:
+    """photos_by_person: {name: [photo,...]}. A photo with two people goes to both folders."""
+    namer = _Namer()
+    items = []
+    for name, photos in photos_by_person.items():
+        folder = os.path.join(target, safe_folder_name(name))
+        for p in photos:
+            if os.path.normcase(os.path.dirname(os.path.abspath(p.path))) == os.path.normcase(os.path.abspath(folder)):
+                continue
+            items.append(Item(p.id, p.path, namer.pick(folder, p.filename)))
+    return items
+
+
+def execute(items: list[Item], mode: str = "copy",
+            progress: Optional[Callable[[int, int], None]] = None,
+            stop: Optional[Callable[[], bool]] = None) -> Result:
+    """mode 'copy' (default) or 'move'. Move = copy, check size, then remove the original."""
+    if mode not in ("copy", "move"):
+        raise ValueError(mode)
+    res = Result()
+    total = len(items)
+    for i, it in enumerate(items, 1):
+        if stop and stop():
+            break
+        try:
+            if not os.path.exists(it.src):
+                res.skipped.append((it, "원본이 없습니다"))
+                continue
+            dst = it.dst
+            if os.path.exists(dst):  # appeared after planning: never overwrite
+                stem, ext = os.path.splitext(dst)
+                n = 1
+                while os.path.exists(f"{stem}_{n}{ext}"):
+                    n += 1
+                dst = f"{stem}_{n}{ext}"
+                it.dst = dst
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if mode == "move" and _same_device(it.src, os.path.dirname(dst)):
+                os.rename(it.src, dst)  # atomic on the same drive, refuses to overwrite on Windows
+            else:
+                _copy_checked(it.src, dst)
+                if mode == "move":
+                    os.remove(it.src)
+            res.done.append(it)
+        except Exception as e:
+            res.failed.append((it, str(e)))
+        if progress:
+            progress(i, total)
+    return res
+
+
+def _same_device(a: str, b_dir: str) -> bool:
+    try:
+        return os.stat(a).st_dev == os.stat(b_dir).st_dev
+    except OSError:
+        return False
+
+
+def _copy_checked(src: str, dst: str) -> None:
+    tmp = dst + ".partial"
+    try:
+        shutil.copy2(src, tmp)
+        if os.path.getsize(tmp) != os.path.getsize(src):
+            raise OSError("복사한 파일 크기가 다릅니다")
+        if os.path.exists(dst):
+            raise FileExistsError(dst)
+        os.rename(tmp, dst)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise

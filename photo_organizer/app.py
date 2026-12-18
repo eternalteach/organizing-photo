@@ -1,0 +1,1815 @@
+"""Main window (tkinter)."""
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from collections import OrderedDict
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import Callable, Optional
+
+from PIL import Image, ImageTk
+
+from . import __version__, faces, filetags, mapview, organize, paths, scanner, tagsync, thumbs
+from .library import Library, clean_tag
+
+APP_TITLE = "사진정리"
+SORT_LABELS = OrderedDict([
+    ("taken_desc", "촬영일 (최신순)"),
+    ("taken_asc", "촬영일 (오래된순)"),
+    ("name", "파일 이름"),
+    ("folder", "폴더"),
+])
+BG = "#f4f4f4"
+SEL = "#2f6fd6"
+
+
+# =============================================================================== helpers
+class Worker:
+    """Runs a function in a thread and hands results back to the Tk thread through a queue."""
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.q: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._poll()
+
+    def _poll(self):
+        try:
+            for _ in range(200):
+                fn = self.q.get_nowait()
+                try:
+                    fn()
+                except Exception as e:  # keep the UI alive
+                    print("UI callback error:", e, file=sys.stderr)
+        except queue.Empty:
+            pass
+        self.root.after(40, self._poll)
+
+    def ui(self, fn: Callable[[], None]) -> None:
+        self.q.put(fn)
+
+    def run(self, fn: Callable, done: Optional[Callable] = None, error: Optional[Callable] = None):
+        def target():
+            try:
+                res = fn()
+            except Exception as e:
+                if error:
+                    self.ui(lambda e=e: error(e))
+                else:
+                    self.ui(lambda e=e: messagebox.showerror(APP_TITLE, f"오류가 났어요:\n{e}"))
+                return
+            if done:
+                self.ui(lambda: done(res))
+
+        t = threading.Thread(target=target, daemon=True)
+        t.start()
+        return t
+
+
+def open_in_explorer(path: str) -> None:
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", path])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(path)])
+    except OSError:
+        pass
+
+
+def fmt_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return str(n)
+
+
+class ScrollFrame(ttk.Frame):
+    """A vertically scrollable frame."""
+
+    def __init__(self, master, **kw):
+        super().__init__(master, **kw)
+        self.canvas = tk.Canvas(self, highlightthickness=0, background=BG)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = ttk.Frame(self.canvas)
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._win, width=e.width))
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vsb.pack(side="right", fill="y")
+        for w in (self.canvas, self.inner):
+            w.bind("<Enter>", lambda e: self._bind_wheel(True))
+            w.bind("<Leave>", lambda e: self._bind_wheel(False))
+
+    def _bind_wheel(self, on: bool):
+        if on:
+            self.canvas.bind_all("<MouseWheel>", self._wheel)
+            self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
+            self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
+        else:
+            self.canvas.unbind_all("<MouseWheel>")
+            self.canvas.unbind_all("<Button-4>")
+            self.canvas.unbind_all("<Button-5>")
+
+    def _wheel(self, e):
+        self.canvas.yview_scroll(int(-e.delta / 40) or (-1 if e.delta > 0 else 1), "units")
+
+    def clear(self):
+        for c in self.inner.winfo_children():
+            c.destroy()
+        self.canvas.yview_moveto(0)
+
+
+# =============================================================================== thumbnail grid
+class ThumbGrid(ttk.Frame):
+    PAD = 8
+    TEXT_H = 18
+
+    def __init__(self, master, app: "App"):
+        super().__init__(master)
+        self.app = app
+        self.size = int(app.settings.get("thumb_size", 150))
+        self.ids: list[int] = []
+        self.meta: dict[int, tuple] = {}  # id -> (path, size, mtime, filename, taken)
+        self.selected: set[int] = set()
+        self.anchor: Optional[int] = None  # index
+        self.cursor: Optional[int] = None  # index
+        self.images: "OrderedDict[tuple, ImageTk.PhotoImage]" = OrderedDict()
+        self.pending: set[tuple] = set()
+        self.req_q: "queue.LifoQueue[tuple]" = queue.LifoQueue()
+        self.on_select: Callable[[], None] = lambda: None
+        self.on_open: Callable[[int], None] = lambda pid: None
+        self.on_context: Callable[[tk.Event], None] = lambda e: None
+        self.on_photos_changed: Callable[[], None] = lambda: None
+
+        self.canvas = tk.Canvas(self, background="white", highlightthickness=0, takefocus=1)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self._yview)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vsb.pack(side="right", fill="y")
+        self.empty_text = ""
+
+        c = self.canvas
+        c.bind("<Configure>", lambda e: self.redraw(relayout=True))
+        c.bind("<Button-1>", self._click)
+        c.bind("<Control-Button-1>", lambda e: self._click(e, ctrl=True))
+        c.bind("<Shift-Button-1>", lambda e: self._click(e, shift=True))
+        c.bind("<Double-Button-1>", self._double)
+        c.bind("<Button-3>", self._right)
+        c.bind("<MouseWheel>", lambda e: self._scroll(-e.delta / 120 * 2))
+        c.bind("<Button-4>", lambda e: self._scroll(-2))
+        c.bind("<Button-5>", lambda e: self._scroll(2))
+        for key, d in (("<Left>", -1), ("<Right>", 1)):
+            c.bind(key, lambda e, d=d: self._move(d, e))
+        c.bind("<Up>", lambda e: self._move(-self.cols, e))
+        c.bind("<Down>", lambda e: self._move(self.cols, e))
+        c.bind("<Prior>", lambda e: self._move(-self.cols * self.visible_rows(), e))
+        c.bind("<Next>", lambda e: self._move(self.cols * self.visible_rows(), e))
+        c.bind("<Home>", lambda e: self._goto(0, e))
+        c.bind("<End>", lambda e: self._goto(len(self.ids) - 1, e))
+        c.bind("<Return>", lambda e: self.cursor is not None and self.on_open(self.ids[self.cursor]))
+        c.bind("<Control-a>", lambda e: self.select_all())
+        c.bind("<Escape>", lambda e: self.set_selection([]))
+
+        for _ in range(3):
+            threading.Thread(target=self._thumb_worker, daemon=True).start()
+
+    # ----------------------------------------------------------------- geometry
+    @property
+    def cell_w(self):
+        return self.size + self.PAD * 2
+
+    @property
+    def cell_h(self):
+        return self.size + self.PAD * 2 + self.TEXT_H
+
+    @property
+    def cols(self):
+        return max(1, (self.canvas.winfo_width() or 600) // self.cell_w)
+
+    def visible_rows(self):
+        return max(1, (self.canvas.winfo_height() or 400) // self.cell_h)
+
+    def total_height(self):
+        rows = (len(self.ids) + self.cols - 1) // self.cols
+        return rows * self.cell_h + self.PAD
+
+    def _yview(self, *args):
+        self.canvas.yview(*args)
+        self.redraw()
+
+    def _scroll(self, units):
+        self.canvas.yview_scroll(int(units) or (1 if units > 0 else -1), "units")
+        self.redraw()
+
+    # ----------------------------------------------------------------- data
+    def set_photos(self, ids: list[int], meta: dict[int, tuple], keep_selection=True):
+        self.ids = ids
+        self.meta = meta
+        index = {pid: i for i, pid in enumerate(ids)}
+        if keep_selection:
+            self.selected &= set(ids)
+        else:
+            self.selected = set()
+        if self.cursor is not None and (self.cursor >= len(ids)):
+            self.cursor = None
+        self.anchor = self.cursor
+        if not keep_selection:
+            self.canvas.yview_moveto(0)
+            self.cursor = self.anchor = None
+        self._index = index
+        self.redraw(relayout=True)
+        self.on_select()
+        self.on_photos_changed()
+
+    def set_size(self, size: int):
+        if size == self.size:
+            return
+        first = self.first_visible_index()
+        self.size = size
+        self.images.clear()
+        self.redraw(relayout=True)
+        self.scroll_to_index(first, top=True)
+
+    def first_visible_index(self) -> int:
+        y = self.canvas.canvasy(0)
+        return int(y // self.cell_h) * self.cols
+
+    def scroll_to_index(self, idx: int, top=False):
+        if not self.ids:
+            return
+        total = self.total_height()
+        row_y = (idx // self.cols) * self.cell_h
+        view_top = self.canvas.canvasy(0)
+        view_h = self.canvas.winfo_height()
+        if top or row_y < view_top:
+            self.canvas.yview_moveto(row_y / max(total, 1))
+        elif row_y + self.cell_h > view_top + view_h:
+            self.canvas.yview_moveto((row_y + self.cell_h - view_h) / max(total, 1))
+        self.redraw()
+
+    # ----------------------------------------------------------------- drawing
+    def redraw(self, relayout=False):
+        c = self.canvas
+        width = c.winfo_width() or 600
+        total = self.total_height()
+        if relayout:
+            c.configure(scrollregion=(0, 0, width, max(total, c.winfo_height())))
+        c.delete("all")
+        if not self.ids:
+            c.create_text(width // 2, 60, text=self.empty_text, fill="#888", font=("", 11), justify="center")
+            return
+        top = c.canvasy(0)
+        bottom = top + (c.winfo_height() or 400)
+        cols = self.cols
+        first_row = max(0, int(top // self.cell_h))
+        last_row = int(bottom // self.cell_h) + 1
+        x_off = max(0, (width - cols * self.cell_w) // 2)
+        wanted = []
+        for row in range(first_row, last_row + 1):
+            for col in range(cols):
+                i = row * cols + col
+                if i >= len(self.ids):
+                    break
+                pid = self.ids[i]
+                x = x_off + col * self.cell_w
+                y = row * self.cell_h
+                sel = pid in self.selected
+                if sel:
+                    c.create_rectangle(x + 2, y + 2, x + self.cell_w - 2, y + self.cell_h - 2,
+                                       fill="#dbe7fb", outline=SEL, width=2)
+                if i == self.cursor:
+                    c.create_rectangle(x + 1, y + 1, x + self.cell_w - 1, y + self.cell_h - 1,
+                                       outline="#888", dash=(2, 2))
+                key = (pid, self.size)
+                img = self.images.get(key)
+                cx, cy = x + self.cell_w // 2, y + self.PAD + self.size // 2
+                if img is not None:
+                    self.images.move_to_end(key)
+                    c.create_image(cx, cy, image=img)
+                else:
+                    c.create_rectangle(cx - self.size // 2 + 10, cy - self.size // 2 + 10,
+                                       cx + self.size // 2 - 10, cy + self.size // 2 - 10,
+                                       fill="#eee", outline="")
+                    wanted.append(key)
+                m = self.meta.get(pid)
+                label = (m[4] or "")[:10] if m else ""
+                c.create_text(cx, y + self.PAD * 2 + self.size + 2, text=label, fill="#555",
+                              font=("", 8), anchor="n")
+        for key in reversed(wanted):
+            if key not in self.pending:
+                self.pending.add(key)
+                self.req_q.put(key)
+
+    def _thumb_worker(self):
+        while True:
+            key = self.req_q.get()
+            pid, size = key
+            m = self.meta.get(pid)
+            img = None
+            if m and size == self.size:
+                path, fsize, mtime = m[0], m[1], m[2]
+                tp = thumbs.make_thumb(self.app.cache_dir, path, fsize, mtime)
+                if tp:
+                    try:
+                        with Image.open(tp) as im:
+                            im = im.convert("RGB")
+                            im.thumbnail((size, size), Image.LANCZOS)
+                            img = im.copy()
+                    except Exception:
+                        img = None
+                if img is None:
+                    img = Image.new("RGB", (size, size), "#f0d0d0")
+            self.app.worker.ui(lambda key=key, img=img: self._got(key, img))
+
+    def _got(self, key, img):
+        self.pending.discard(key)
+        if img is None or key[1] != self.size:
+            return
+        self.images[key] = ImageTk.PhotoImage(img)
+        while len(self.images) > 600:
+            self.images.popitem(last=False)
+        self._schedule_redraw()
+
+    def _schedule_redraw(self):
+        if not getattr(self, "_redraw_pending", False):
+            self._redraw_pending = True
+
+            def go():
+                self._redraw_pending = False
+                self.redraw()
+
+            self.after(30, go)
+
+    def invalidate(self, pid: int):
+        for key in [k for k in self.images if k[0] == pid]:
+            del self.images[key]
+
+    # ----------------------------------------------------------------- selection
+    def index_at(self, e) -> Optional[int]:
+        width = self.canvas.winfo_width()
+        x_off = max(0, (width - self.cols * self.cell_w) // 2)
+        x = self.canvas.canvasx(e.x) - x_off
+        y = self.canvas.canvasy(e.y)
+        if x < 0 or x >= self.cols * self.cell_w:
+            return None
+        i = int(y // self.cell_h) * self.cols + int(x // self.cell_w)
+        return i if 0 <= i < len(self.ids) else None
+
+    def _click(self, e, ctrl=False, shift=False):
+        self.canvas.focus_set()
+        i = self.index_at(e)
+        if i is None:
+            if not ctrl and not shift:
+                self.set_selection([])
+            return
+        pid = self.ids[i]
+        if shift and self.anchor is not None:
+            a, b = sorted((self.anchor, i))
+            sel = set(self.ids[a:b + 1])
+            if ctrl:
+                sel |= self.selected
+            self.selected = sel
+        elif ctrl:
+            self.selected ^= {pid}
+            self.anchor = i
+        else:
+            self.selected = {pid}
+            self.anchor = i
+        self.cursor = i
+        self.redraw()
+        self.on_select()
+
+    def _double(self, e):
+        i = self.index_at(e)
+        if i is not None:
+            self.on_open(self.ids[i])
+
+    def _right(self, e):
+        i = self.index_at(e)
+        if i is not None and self.ids[i] not in self.selected:
+            self.selected = {self.ids[i]}
+            self.cursor = self.anchor = i
+            self.redraw()
+            self.on_select()
+        if self.selected:
+            self.on_context(e)
+
+    def _move(self, d, e):
+        if not self.ids:
+            return
+        i = 0 if self.cursor is None else min(max(self.cursor + d, 0), len(self.ids) - 1)
+        self._goto(i, e)
+
+    def _goto(self, i, e):
+        if not self.ids:
+            return
+        i = min(max(i, 0), len(self.ids) - 1)
+        shift = bool(e.state & 0x0001)
+        if shift and self.anchor is not None:
+            a, b = sorted((self.anchor, i))
+            self.selected = set(self.ids[a:b + 1])
+        else:
+            self.selected = {self.ids[i]}
+            self.anchor = i
+        self.cursor = i
+        self.scroll_to_index(i)
+        self.on_select()
+
+    def select_all(self):
+        self.selected = set(self.ids)
+        self.redraw()
+        self.on_select()
+        return "break"
+
+    def set_selection(self, ids):
+        self.selected = set(ids) & set(self.ids)
+        self.redraw()
+        self.on_select()
+
+    def selected_in_order(self) -> list[int]:
+        return [pid for pid in self.ids if pid in self.selected]
+
+
+# =============================================================================== tag editor
+class TagPanel(ttk.Frame):
+    def __init__(self, master, app: "App"):
+        super().__init__(master)
+        self.app = app
+        self.ids: list[int] = []
+        ttk.Label(self, text="태그", font=("", 10, "bold")).pack(anchor="w")
+        self.chips = ttk.Frame(self)
+        self.chips.pack(fill="x", pady=(2, 4))
+        row = ttk.Frame(self)
+        row.pack(fill="x")
+        self.entry = ttk.Combobox(row, postcommand=self._fill_values)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.entry.bind("<Return>", lambda e: self.add())
+        self.add_btn = ttk.Button(row, text="추가", width=5, command=self.add)
+        self.add_btn.pack(side="left", padx=(4, 0))
+        self.hint = ttk.Label(self, text="쉼표(,)로 여러 개를 한 번에 넣을 수 있어요", foreground="#888")
+        self.hint.pack(anchor="w")
+        self.set_photos([])
+
+    def _fill_values(self):
+        typed = self.entry.get().strip().lower()
+        names = self.app.lib.all_tag_names()
+        if typed:
+            names = [n for n in names if typed in n.lower()]
+        self.entry["values"] = names[:200]
+
+    def set_photos(self, ids: list[int]):
+        self.ids = ids
+        for c in self.chips.winfo_children():
+            c.destroy()
+        state = "normal" if ids else "disabled"
+        self.entry.configure(state=state)
+        self.add_btn.configure(state=state)
+        if not ids:
+            ttk.Label(self.chips, text="사진을 고르면 태그를 달 수 있어요", foreground="#888").pack(anchor="w")
+            return
+        per = self.app.lib.tags_for_many(ids)
+        counts: dict[str, int] = {}
+        for tags in per.values():
+            for t in tags:
+                counts[t] = counts.get(t, 0) + 1
+        if not counts:
+            ttk.Label(self.chips, text="아직 태그가 없어요", foreground="#888").pack(anchor="w")
+            return
+        wrap = tk.Frame(self.chips, background=BG)
+        wrap.pack(fill="x")
+        x_line = tk.Frame(wrap, background=BG)
+        x_line.pack(fill="x", anchor="w")
+        used = 0
+        maxw = 300
+        for name in sorted(counts, key=str.lower):
+            n = counts[name]
+            label = name if n == len(ids) else f"{name} ({n}/{len(ids)})"
+            est = len(label) * 9 + (60 if n != len(ids) else 40)
+            if used + est > maxw and used > 0:
+                x_line = tk.Frame(wrap, background=BG)
+                x_line.pack(fill="x", anchor="w")
+                used = 0
+            used += est
+            bg = "#e3ecfa" if n == len(ids) else "#eeeeee"
+            chip = tk.Frame(x_line, background=bg, padx=4, pady=1)
+            chip.pack(side="left", padx=2, pady=2)
+            tk.Label(chip, text=label, background=bg).pack(side="left")
+            x = tk.Label(chip, text="✕", background=bg, foreground="#a33", cursor="hand2")
+            x.pack(side="left", padx=(3, 0))
+            x.bind("<Button-1>", lambda e, t=name: self.remove(t))
+            if n != len(ids):
+                plus = tk.Label(chip, text="＋", background=bg, foreground="#264", cursor="hand2")
+                plus.pack(side="left", padx=(3, 0))
+                plus.bind("<Button-1>", lambda e, t=name: self.app.add_tags(self.ids, [t]))
+
+    def add(self):
+        text = self.entry.get()
+        names = [clean_tag(t) for t in text.replace("，", ",").split(",")]
+        names = [n for n in names if n]
+        if names and self.ids:
+            self.app.add_tags(self.ids, names)
+        self.entry.set("")
+
+    def remove(self, name):
+        self.app.remove_tags(self.ids, [name])
+
+    def focus(self):
+        self.entry.focus_set()
+
+
+# =============================================================================== viewer
+class Viewer(tk.Toplevel):
+    def __init__(self, app: "App", ids: list[int], start: int):
+        super().__init__(app.root)
+        self.app, self.ids, self.i = app, ids, start
+        self.title("크게 보기")
+        self.geometry("1100x800")
+        self.configure(background="black")
+        self.label = tk.Label(self, background="black")
+        self.label.pack(fill="both", expand=True)
+        self.info = tk.Label(self, background="#222", foreground="white", anchor="w", padx=8)
+        self.info.pack(fill="x")
+        self.bind("<Left>", lambda e: self.go(-1))
+        self.bind("<Right>", lambda e: self.go(1))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Configure>", lambda e: self._resize())
+        self._img = None
+        self._pil = None
+        self._job = None
+        self.focus_set()
+        self.show()
+
+    def go(self, d):
+        self.i = min(max(self.i + d, 0), len(self.ids) - 1)
+        self.show()
+
+    def show(self):
+        pid = self.ids[self.i]
+        p = self.app.lib.get_photo(pid)
+        if not p:
+            return
+        tags = ", ".join(self.app.lib.tags_of(pid))
+        people = ", ".join(self.app.lib.persons_in_photo(pid))
+        extra = (f"   태그: {tags}" if tags else "") + (f"   인물: {people}" if people else "")
+        self.info.configure(text=f"{self.i + 1}/{len(self.ids)}   {p.taken_at}   {p.filename}{extra}   (← → 넘기기, Esc 닫기)")
+        path = p.path
+
+        def load():
+            return thumbs.load_preview(path, 2400)
+
+        def done(im):
+            if self.winfo_exists() and self.ids[self.i] == pid:
+                self._pil = im
+                self._resize()
+
+        self.app.worker.run(load, done)
+
+    def _resize(self):
+        if self._pil is None:
+            return
+        w, h = max(100, self.label.winfo_width()), max(100, self.label.winfo_height())
+        im = self._pil.copy()
+        im.thumbnail((w, h), Image.LANCZOS)
+        self._img = ImageTk.PhotoImage(im)
+        self.label.configure(image=self._img)
+
+
+# =============================================================================== main app
+class App:
+    def __init__(self, root: tk.Tk, db_file: Optional[Path] = None):
+        self.root = root
+        self.settings = paths.load_settings()
+        self.settings.setdefault("tag_storage", tagsync.DB_AND_FILE)
+        self.settings.setdefault("group_threshold", faces.DEFAULT_GROUP_THRESHOLD)
+        self.settings.setdefault("suggest_threshold", faces.DEFAULT_SUGGEST_THRESHOLD)
+        self.lib = Library(db_file or paths.db_path())
+        self.cache_dir = paths.cache_dir()
+        self.worker = Worker(root)
+        self.filter: dict = {}
+        self.filter_label = "전체 사진"
+        self.busy: dict[str, bool] = {}
+        self.stop_flags: dict[str, bool] = {}
+        self.file_tag_failures: list[tuple[str, str]] = []
+        self._tag_write_q: "queue.Queue[list[int]]" = queue.Queue()
+        threading.Thread(target=self._tag_writer, daemon=True).start()
+
+        root.title(APP_TITLE)
+        root.geometry(self.settings.get("geometry", "1400x860"))
+        root.minsize(900, 600)
+        root.configure(background=BG)
+        self._style()
+        self._menu()
+        self._layout()
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        root.bind_all("<Control-f>", lambda e: (self.search_entry.focus_set(), self.search_entry.select_range(0, "end")))
+        root.bind("<KeyPress-t>", self._tag_shortcut)
+        self.refresh_sidebar()
+        self.refresh_photos(keep_selection=False)
+        if not self.lib.roots():
+            self.root.after(300, self._first_run)
+
+    # ----------------------------------------------------------------- setup
+    def _style(self):
+        st = ttk.Style(self.root)
+        if "vista" in st.theme_names():
+            st.theme_use("vista")
+        elif "clam" in st.theme_names():
+            st.theme_use("clam")
+        fam = "Malgun Gothic" if sys.platform == "win32" else None
+        if fam:
+            for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+                try:
+                    from tkinter import font
+                    font.nametofont(name).configure(family=fam)
+                except Exception:
+                    pass
+        st.configure("Treeview", rowheight=24)
+        st.configure("Status.TLabel", background="#e8e8e8", padding=(8, 3))
+
+    def _menu(self):
+        m = tk.Menu(self.root)
+        f = tk.Menu(m, tearoff=False)
+        f.add_command(label="폴더 추가…", command=self.add_folder)
+        f.add_command(label="다시 스캔", command=self.rescan)
+        f.add_separator()
+        f.add_command(label="끝내기", command=self.quit)
+        m.add_cascade(label="파일", menu=f)
+        o = tk.Menu(m, tearoff=False)
+        o.add_command(label="1단계: 날짜별 정리…", command=lambda: OrganizeDialog(self, "date"))
+        o.add_command(label="2단계: 인물별 정리…", command=lambda: OrganizeDialog(self, "person"))
+        m.add_cascade(label="정리", menu=o)
+        p = tk.Menu(m, tearoff=False)
+        p.add_command(label="인물 분석 시작", command=self.analyze_faces)
+        p.add_command(label="인물 관리…", command=self.open_people)
+        p.add_separator()
+        p.add_command(label="인물 정보 모두 지우기…", command=self.clear_faces)
+        m.add_cascade(label="인물", menu=p)
+        v = tk.Menu(m, tearoff=False)
+        v.add_command(label="사진 목록", command=lambda: self.center.select(self.grid))
+        v.add_command(label="지도", command=lambda: self.center.select(self.map))
+        m.add_cascade(label="보기", menu=v)
+        s = tk.Menu(m, tearoff=False)
+        s.add_command(label="설정…", command=lambda: SettingsDialog(self))
+        m.add_cascade(label="설정", menu=s)
+        h = tk.Menu(m, tearoff=False)
+        h.add_command(label="검색 방법", command=self.search_help)
+        h.add_command(label="정보", command=lambda: messagebox.showinfo(
+            APP_TITLE, f"{APP_TITLE} {__version__}\n\n데이터 위치:\n{paths.data_dir()}"))
+        m.add_cascade(label="도움말", menu=h)
+        self.root.configure(menu=m)
+
+    def _layout(self):
+        bar = ttk.Frame(self.root, padding=(6, 6))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="📁 폴더 추가", command=self.add_folder).pack(side="left")
+        ttk.Button(bar, text="⟳ 다시 스캔", command=self.rescan).pack(side="left", padx=(4, 12))
+        ttk.Label(bar, text="검색").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_entry = ttk.Entry(bar, textvariable=self.search_var, width=34)
+        self.search_entry.pack(side="left", padx=4)
+        self.search_entry.bind("<Return>", lambda e: self.refresh_photos(keep_selection=False))
+        self.search_var.trace_add("write", lambda *a: self._debounce("search", 350,
+                                                                     lambda: self.refresh_photos(False)))
+        ttk.Button(bar, text="?", width=2, command=self.search_help).pack(side="left")
+        ttk.Label(bar, text="  정렬").pack(side="left")
+        self.sort_var = tk.StringVar(value=SORT_LABELS.get(self.settings.get("sort", "taken_desc")))
+        sort = ttk.Combobox(bar, textvariable=self.sort_var, values=list(SORT_LABELS.values()),
+                            state="readonly", width=15)
+        sort.pack(side="left", padx=4)
+        sort.bind("<<ComboboxSelected>>", lambda e: self.refresh_photos(True))
+        ttk.Label(bar, text="  크기").pack(side="left")
+        self.size_var = tk.IntVar(value=int(self.settings.get("thumb_size", 150)))
+        ttk.Scale(bar, from_=90, to=300, variable=self.size_var, length=110,
+                  command=lambda v: self._debounce("size", 120, lambda: self.grid.set_size(self.size_var.get()))
+                  ).pack(side="left")
+        ttk.Button(bar, text="정리…", command=self._organize_menu).pack(side="right")
+        ttk.Button(bar, text="👤 인물", command=self.open_people).pack(side="right", padx=4)
+        ttk.Button(bar, text="🗺 지도", command=self.toggle_map).pack(side="right")
+
+        self.status_var = tk.StringVar()
+        self.task_var = tk.StringVar()
+        sb = ttk.Frame(self.root)
+        sb.pack(fill="x", side="bottom")
+        ttk.Label(sb, textvariable=self.status_var, style="Status.TLabel").pack(side="left", fill="x", expand=True)
+        ttk.Label(sb, textvariable=self.task_var, style="Status.TLabel").pack(side="right")
+
+        main = ttk.PanedWindow(self.root, orient="horizontal")
+        main.pack(fill="both", expand=True)
+
+        left = ttk.Frame(main, padding=(4, 0))
+        self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
+        tsb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=tsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        tsb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._tree_select)
+        self.tree.bind("<Button-3>", self._tree_menu)
+        main.add(left, weight=0)
+
+        self.center = ttk.Notebook(main)
+        self.grid = ThumbGrid(self.center, self)
+        self.grid.on_select = lambda: self._debounce("select", 120, self.show_selection)
+        self.grid.on_open = self.open_viewer
+        self.grid.on_context = self._grid_menu
+        self.grid.on_photos_changed = self._photos_changed
+        self.center.add(self.grid, text="  사진  ")
+        self.map = mapview.MapView(self.center, paths.tile_dir())
+        self.map.on_pick = self._map_pick
+        self.map.on_open = self.open_viewer
+        self.map.empty_text = ("지금 보이는 사진 중에 위치 정보가 있는 사진이 없어요.\n"
+                               "휴대폰 카메라의 '위치 태그' 설정을 켜고 찍은 사진에 위치가 들어 있어요.")
+        self.center.add(self.map, text="  지도  ")
+        self.center.bind("<<NotebookTabChanged>>", lambda e: self._map_tab_changed())
+        self._map_dirty = True
+        main.add(self.center, weight=1)
+
+        right = ttk.Frame(main, padding=8, width=340)
+        pbox = tk.Frame(right, width=324, height=324, background="#ddd")
+        pbox.pack_propagate(False)
+        pbox.pack(anchor="n")
+        self.preview = tk.Label(pbox, background="#ddd", text="사진을 고르세요")
+        self.preview.pack(fill="both", expand=True)
+        self.preview.bind("<Double-Button-1>", lambda e: self.grid.cursor is not None and
+                          self.open_viewer(self.grid.ids[self.grid.cursor]))
+        self.info = ttk.Label(right, text="", justify="left", wraplength=320)
+        self.info.pack(fill="x", pady=6)
+        self.people_label = ttk.Label(right, text="", justify="left", wraplength=320, foreground="#245")
+        self.people_label.pack(fill="x")
+        self.tags = TagPanel(right, self)
+        self.tags.pack(fill="x", pady=(8, 0))
+        self.open_btn = ttk.Button(right, text="탐색기에서 보기", command=self._open_selected)
+        self.open_btn.pack(anchor="w", pady=(10, 0))
+        main.add(right, weight=0)
+        self.tree.column("#0", width=240)
+        self._main_pane = main
+        self.root.after(50, self._place_sashes)
+
+
+    def _place_sashes(self):
+        w = self._main_pane.winfo_width()
+        if w < 50:
+            self.root.after(50, self._place_sashes)
+            return
+        try:
+            self._main_pane.sashpos(0, 250)
+            self._main_pane.sashpos(1, w - 360)
+        except tk.TclError:
+            pass
+
+    def _organize_menu(self):
+        m = tk.Menu(self.root, tearoff=False)
+        m.add_command(label="1단계: 날짜별 정리…", command=lambda: OrganizeDialog(self, "date"))
+        m.add_command(label="2단계: 인물별 정리…", command=lambda: OrganizeDialog(self, "person"))
+        m.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+
+    def _debounce(self, name, ms, fn):
+        job = getattr(self, f"_job_{name}", None)
+        if job:
+            self.root.after_cancel(job)
+        setattr(self, f"_job_{name}", self.root.after(ms, fn))
+
+    def _first_run(self):
+        if messagebox.askyesno(APP_TITLE, "사진이 있는 폴더를 추가할까요?\n\n하위 폴더까지 모두 찾아요. 원본 사진은 옮기거나 지우지 않아요."):
+            self.add_folder()
+
+    def _tag_shortcut(self, e):
+        if isinstance(e.widget, (tk.Entry, ttk.Entry, ttk.Combobox)):
+            return
+        if self.grid.selected:
+            self.tags.focus()
+            return "break"
+
+    # ----------------------------------------------------------------- sidebar
+    def refresh_sidebar(self):
+        t = self.tree
+        open_state = {iid: t.item(iid, "open") for iid in ("folders", "tags", "people", "dates", "cameras")
+                      if t.exists(iid)}
+        sel = t.selection()
+        t.delete(*t.get_children())
+        self._tree_filters = {}
+
+        def add(parent, iid, text, flt=None, open_=False):
+            t.insert(parent, "end", iid=iid, text=text, open=open_state.get(iid, open_))
+            if flt is not None:
+                self._tree_filters[iid] = flt
+
+        add("", "all", f"전체 사진 ({self.lib.count_photos():,})", {})
+        add("", "folders", "📁 폴더", open_=True)
+        for rid, path in self.lib.roots():
+            add("folders", f"root:{rid}", path, {"root_id": rid})
+        add("", "tags", "🏷 태그", open_=True)
+        add("tags", "untagged", f"태그 없는 사진 ({self.lib.untagged_count():,})", {"untagged": True})
+        for name, n in self.lib.tag_counts():
+            add("tags", f"tag:{name}", f"{name} ({n:,})", {"tag": name})
+        add("", "people", "👤 인물", open_=True)
+        for pid, name, n in self.lib.persons():
+            add("people", f"person:{pid}", f"{name} ({n:,})", {"person": name})
+        add("people", "people_manage", "인물 관리…")
+        add("", "dates", "📅 날짜")
+        years: dict[str, list] = {}
+        for month, n in self.lib.month_counts():
+            years.setdefault(month[:4], []).append((month, n))
+        for y, months in years.items():
+            add("dates", f"year:{y}", f"{y} ({sum(n for _, n in months):,})", {"month": y})
+            for month, n in months:
+                add(f"year:{y}", f"month:{month}", f"{month[5:]}월 ({n:,})", {"month": month})
+        add("", "cameras", "📷 카메라")
+        for cam, n in self.lib.camera_counts():
+            add("cameras", f"cam:{cam}", f"{cam or '(알 수 없음)'} ({n:,})", {"camera": cam})
+        add("", "located", f"📍 위치 있는 사진 ({self.lib.location_count():,})", {"has_location": True})
+        if sel and t.exists(sel[0]):
+            t.selection_set(sel[0])
+        elif not sel:
+            pass
+
+    def _tree_select(self, e=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        if iid == "people_manage":
+            self.open_people()
+            return
+        if iid in self._tree_filters:
+            new = self._tree_filters[iid]
+            if new != self.filter:
+                self.filter = new
+                self.filter_label = self.tree.item(iid, "text")
+                self.refresh_photos(keep_selection=False)
+
+    def _tree_menu(self, e):
+        iid = self.tree.identify_row(e.y)
+        if not iid:
+            return
+        m = tk.Menu(self.root, tearoff=False)
+        if iid.startswith("tag:"):
+            name = iid[4:]
+            m.add_command(label=f"'{name}' 이름 바꾸기…", command=lambda: self.rename_tag(name))
+            m.add_command(label=f"'{name}' 태그 지우기…", command=lambda: self.delete_tag(name))
+        elif iid.startswith("root:"):
+            rid = int(iid[5:])
+            m.add_command(label="이 폴더 다시 스캔", command=self.rescan)
+            m.add_command(label="목록에서 빼기…", command=lambda: self.remove_root(rid))
+        elif iid.startswith("person:"):
+            m.add_command(label="인물 관리…", command=self.open_people)
+        else:
+            return
+        m.tk_popup(e.x_root, e.y_root)
+
+    # ----------------------------------------------------------------- photos
+    def current_sort(self) -> str:
+        label = self.sort_var.get()
+        for k, v in SORT_LABELS.items():
+            if v == label:
+                return k
+        return "taken_desc"
+
+    def refresh_photos(self, keep_selection=True):
+        query = self.search_var.get()
+        ids = self.lib.search(query, sort=self.current_sort(), **self.filter)
+        rows = {}
+        for chunk_start in range(0, len(ids), 900):
+            chunk = ids[chunk_start:chunk_start + 900]
+            marks = ",".join("?" * len(chunk))
+            for r in self.lib.q(f"SELECT id, path, size, mtime, filename, taken_at FROM photos WHERE id IN ({marks})",
+                                chunk):
+                rows[r[0]] = (r[1], r[2], r[3], r[4], r[5])
+        if not self.lib.roots():
+            self.grid.empty_text = "‘📁 폴더 추가’를 눌러 사진 폴더를 등록해 주세요."
+        else:
+            self.grid.empty_text = "조건에 맞는 사진이 없어요."
+        self.grid.set_photos(ids, rows, keep_selection=keep_selection)
+        self.update_status()
+
+    def update_status(self):
+        n = len(self.grid.ids)
+        s = len(self.grid.selected)
+        text = f"{self.filter_label.split(' (')[0]} · {n:,}장"
+        if s:
+            text += f" 중 {s:,}장 선택"
+        if self.settings.get("tag_storage") == tagsync.DB_ONLY:
+            text += " · 태그: 데이터베이스만"
+        else:
+            text += " · 태그: 데이터베이스+파일"
+        if self.file_tag_failures:
+            text += f" · 파일에 못 쓴 사진 {len(self.file_tag_failures)}장"
+        if hasattr(self, "map") and self.map_visible():
+            text += f" · 지도에 {len(self.map.points):,}장"
+
+        self.status_var.set(text)
+
+    def show_selection(self):
+        ids = self.grid.selected_in_order()
+        self.update_status()
+        self.map.set_highlight(ids)
+        self.tags.set_photos(ids)
+        if not ids:
+            self.preview.configure(image="", text="사진을 고르세요")
+            self._preview_img = None
+            self.info.configure(text="")
+            self.people_label.configure(text="")
+            return
+        pid = self.grid.ids[self.grid.cursor] if self.grid.cursor is not None and \
+            self.grid.ids[self.grid.cursor] in self.grid.selected else ids[0]
+        p = self.lib.get_photo(pid)
+        if not p:
+            return
+        src = "" if p.taken_source == "exif" else " (파일 날짜)"
+        lines = [p.filename, f"촬영일: {p.taken_at}{src}", f"{p.width}×{p.height} · {fmt_size(p.size)}"]
+        if p.camera:
+            lines.append(f"카메라: {p.camera}")
+        if p.lat is not None:
+            lines.append(f"위치: {p.lat:.5f}, {p.lon:.5f}")
+        lines.append(p.folder)
+        if len(ids) > 1:
+            lines.insert(0, f"{len(ids):,}장 선택됨 (태그는 선택한 사진 모두에 적용돼요)")
+        self.info.configure(text="\n".join(lines))
+        people = self.lib.persons_in_photo(pid)
+        self.people_label.configure(text=("인물: " + ", ".join(people)) if people else "")
+        path = p.path
+
+        def load():
+            return thumbs.load_preview(path, 640)
+
+        def done(im):
+            cur = self.grid.selected_in_order()
+            if not cur or pid not in cur:
+                return
+            if im is None:
+                self.preview.configure(image="", text="미리보기를 만들 수 없어요")
+                return
+            im.thumbnail((320, 320), Image.LANCZOS)
+            self._preview_img = ImageTk.PhotoImage(im)
+            self.preview.configure(image=self._preview_img, text="")
+
+        self.worker.run(load, done)
+
+    def open_viewer(self, pid: int):
+        if pid in self.grid.ids:
+            Viewer(self, list(self.grid.ids), self.grid.ids.index(pid))
+
+    def _open_selected(self):
+        ids = self.grid.selected_in_order()
+        if ids:
+            p = self.lib.get_photo(ids[0])
+            if p:
+                open_in_explorer(p.path)
+
+    def _grid_menu(self, e):
+        m = tk.Menu(self.root, tearoff=False)
+        n = len(self.grid.selected)
+        m.add_command(label="크게 보기", command=lambda: self.open_viewer(self.grid.selected_in_order()[0]))
+        m.add_command(label="탐색기에서 보기", command=self._open_selected)
+        m.add_separator()
+        m.add_command(label=f"태그 달기… ({n}장)", command=self.tags.focus)
+        m.add_command(label=f"선택한 사진 날짜별로 정리… ({n}장)",
+                      command=lambda: OrganizeDialog(self, "date", selected_only=True))
+        m.tk_popup(e.x_root, e.y_root)
+
+    # ----------------------------------------------------------------- tags
+    def add_tags(self, ids, names):
+        self.lib.add_tags(ids, names)
+        self._after_tag_change(ids)
+
+    def remove_tags(self, ids, names):
+        self.lib.remove_tags(ids, names)
+        self._after_tag_change(ids)
+
+    def _after_tag_change(self, ids):
+        self.tags.set_photos(self.grid.selected_in_order())
+        self._debounce("sidebar", 400, self.refresh_sidebar)
+        if self.settings.get("tag_storage", tagsync.DB_AND_FILE) == tagsync.DB_AND_FILE:
+            self._tag_write_q.put(list(ids))
+
+    def _tag_writer(self):
+        while True:
+            ids = self._tag_write_q.get()
+            # gather a burst of edits into one pass
+            time.sleep(0.3)
+            while True:
+                try:
+                    ids += self._tag_write_q.get_nowait()
+                except queue.Empty:
+                    break
+            ids = list(dict.fromkeys(ids))
+            total = len(ids)
+            self.worker.ui(lambda: self.task_var.set(f"파일에 태그 쓰는 중 0/{total}"))
+            written, failed = tagsync.write_files(
+                self.lib, ids,
+                progress=lambda i, n: self.worker.ui(lambda: self.task_var.set(f"파일에 태그 쓰는 중 {i}/{n}")))
+
+            def done():
+                self.task_var.set(f"파일에 태그 씀: {written}장" + (f", 실패 {len(failed)}장" if failed else ""))
+                ok_paths = {p.path for p in self.lib.get_photos(ids)} - {f[0] for f in failed}
+                self.file_tag_failures = [f for f in self.file_tag_failures if f[0] not in ok_paths] + failed
+                for pid in ids:
+                    self.grid.invalidate(pid)
+                self.refresh_photos(True)
+
+            self.worker.ui(done)
+
+    def rename_tag(self, name):
+        new = simpledialog.askstring(APP_TITLE, f"'{name}' 태그의 새 이름", initialvalue=name, parent=self.root)
+        if new and clean_tag(new) and clean_tag(new) != name:
+            ids = self.lib.photos_with_tag(name)
+            self.lib.rename_tag(name, new)
+            self.filter = {}
+            self._after_tag_change(ids)
+            self.refresh_photos(True)
+
+    def delete_tag(self, name):
+        ids = self.lib.photos_with_tag(name)
+        if messagebox.askyesno(APP_TITLE, f"'{name}' 태그를 {len(ids):,}장의 사진에서 지울까요?\n\n사진 파일은 지우지 않아요."):
+            self.lib.delete_tag(name)
+            self.filter = {}
+            self._after_tag_change(ids)
+            self.refresh_photos(True)
+
+    # ----------------------------------------------------------------- folders & scanning
+    def add_folder(self):
+        d = filedialog.askdirectory(title="사진 폴더 고르기", parent=self.root)
+        if not d:
+            return
+        self.lib.add_root(d)
+        self.refresh_sidebar()
+        self.rescan()
+
+    def remove_root(self, rid):
+        path = dict(self.lib.roots()).get(rid, "")
+        if messagebox.askyesno(APP_TITLE, f"이 폴더를 목록에서 뺄까요?\n{path}\n\n프로그램에 저장한 이 폴더 사진의 태그와 인물 정보도 함께 빠져요.\n사진 파일은 그대로 남아요."):
+            self.lib.remove_root(rid)
+            self.filter = {}
+            self.refresh_sidebar()
+            self.refresh_photos(False)
+
+    def rescan(self):
+        if self.busy.get("scan"):
+            return
+        self.busy["scan"] = True
+        roots = self.lib.roots()
+        last_refresh = [time.time()]
+
+        def work():
+            new_total = changed_total = 0
+            for rid, root in roots:
+                if not os.path.isdir(root):
+                    continue
+                self.worker.ui(lambda root=root: self.task_var.set(f"찾는 중: {root}"))
+                known = self.lib.known_files(rid)
+                present = list(scanner.iter_photo_files(root))
+                present_set = set(present)
+                gone = [v[0] for k, v in known.items() if k not in present_set]
+                if gone:
+                    self.lib.mark_missing(gone)
+                todo = []
+                for path in present:
+                    k = known.get(path)
+                    if k:
+                        try:
+                            st = os.stat(path)
+                        except OSError:
+                            continue
+                        if k[1] == st.st_size and abs((k[2] or 0) - st.st_mtime) < 1:
+                            continue
+                    todo.append(path)
+                for i, path in enumerate(todo, 1):
+                    try:
+                        info = scanner.scan_file(path)
+                    except Exception:
+                        continue
+                    _, is_new = self.lib.upsert_photo(info, rid)
+                    new_total += is_new
+                    changed_total += not is_new
+                    if i % 25 == 0 or i == len(todo):
+                        self.worker.ui(lambda i=i, n=len(todo): self.task_var.set(f"사진 읽는 중 {i:,}/{n:,}"))
+                    if time.time() - last_refresh[0] > 3:
+                        last_refresh[0] = time.time()
+                        self.worker.ui(lambda: self.refresh_photos(True))
+            return new_total, changed_total
+
+        def done(res):
+            self.busy["scan"] = False
+            new, changed = res
+            self.task_var.set(f"스캔 끝: 새 사진 {new:,}장" + (f", 바뀐 사진 {changed:,}장" if changed else ""))
+            self.refresh_sidebar()
+            self.refresh_photos(True)
+
+        def err(e):
+            self.busy["scan"] = False
+            self.task_var.set("")
+            messagebox.showerror(APP_TITLE, f"스캔 중 오류가 났어요:\n{e}")
+
+        self.worker.run(work, done, err)
+
+    # ----------------------------------------------------------------- map
+    def map_visible(self) -> bool:
+        try:
+            return self.center.select() == str(self.map)
+        except tk.TclError:
+            return False
+
+    def toggle_map(self):
+        self.center.select(self.grid if self.map_visible() else self.map)
+
+    def _photos_changed(self):
+        self._map_dirty = True
+        if self.map_visible():
+            self._update_map()
+
+    def _map_tab_changed(self):
+        if self.map_visible():
+            self._update_map()
+        else:
+            self.update_status()
+
+    def _update_map(self):
+        if not self._map_dirty:
+            return
+        self._map_dirty = False
+        pts = self.lib.locations(self.grid.ids)
+        if pts != self.map.points:  # keep the user's view when only tags or the selection changed
+            self.map.set_points(pts, fit=True)
+        self.map.set_highlight(self.grid.selected)
+        self.center.tab(self.map, text=f"  지도 ({len(pts):,})  ")
+        self.update_status()
+
+    def _map_pick(self, ids):
+        self.grid.set_selection(ids)
+        if ids and ids[0] in self.grid.ids:
+            self.grid.cursor = self.grid.ids.index(ids[0])
+            self.grid.anchor = self.grid.cursor
+            self.grid.scroll_to_index(self.grid.cursor)
+
+    # ----------------------------------------------------------------- faces
+    def analyze_faces(self, on_progress=None, on_done=None):
+        if self.busy.get("faces"):
+            return
+        if not faces.models_available():
+            messagebox.showerror(APP_TITLE, "얼굴 분석 모델 파일을 찾지 못했어요.")
+            return
+        self.busy["faces"] = True
+        self.stop_flags["faces"] = False
+
+        def work():
+            engine = faces.FaceEngine()
+
+            def prog(i, n):
+                self.worker.ui(lambda: self.task_var.set(f"인물 분석 중 {i:,}/{n:,}"))
+                if on_progress:
+                    self.worker.ui(lambda: on_progress(i, n))
+
+            n = faces.analyze_library(self.lib, engine, prog, stop=lambda: self.stop_flags.get("faces"))
+            faces.refresh_suggestions(self.lib, float(self.settings["suggest_threshold"]))
+            return n
+
+        def done(n):
+            self.busy["faces"] = False
+            done_n, total = self.lib.face_progress()
+            stopped = self.stop_flags.get("faces")
+            self.task_var.set(("인물 분석 멈춤" if stopped else "인물 분석 끝") + f": {done_n:,}/{total:,}장 분석됨")
+            self.refresh_sidebar()
+            if on_done:
+                on_done()
+
+        def err(e):
+            self.busy["faces"] = False
+            messagebox.showerror(APP_TITLE, f"인물 분석 중 오류가 났어요:\n{e}")
+            if on_done:
+                on_done()
+
+        self.worker.run(work, done, err)
+
+    def stop_faces(self):
+        self.stop_flags["faces"] = True
+
+    def open_people(self):
+        if getattr(self, "_people", None) and self._people.winfo_exists():
+            self._people.lift()
+            return
+        self._people = PeopleWindow(self)
+
+    def clear_faces(self):
+        if messagebox.askyesno(APP_TITLE, "얼굴 분석 결과와 인물 이름을 모두 지울까요?\n\n사진 파일과 태그는 그대로예요. 다시 분석할 수 있어요."):
+            self.lib.clear_faces()
+            self.refresh_sidebar()
+
+    # ----------------------------------------------------------------- misc
+    def search_help(self):
+        messagebox.showinfo(APP_TITLE, (
+            "검색창에 이렇게 써 보세요. 여러 조건을 띄어 쓰면 모두 만족하는 사진을 찾아요.\n\n"
+            "가족 바다      → '가족'과 '바다' 태그(또는 파일 이름)\n"
+            "-흔들림        → '흔들림' 태그가 없는 사진\n"
+            "#가족          → 태그만 검색\n"
+            "@엄마          → '엄마'로 이름 붙인 인물이 나온 사진\n"
+            "2024 / 2024-05 / 2024-05-17  → 그때 찍은 사진\n"
+            "위치:있음 / 위치:없음\n"
+            "\"제주 여행\"     → 띄어쓰기가 있는 태그\n\n"
+            "단축키: Ctrl+F 검색, T 태그 입력, Ctrl+A 전체 선택, Enter 크게 보기, Esc 선택 해제"))
+
+    def quit(self):
+        self.settings["geometry"] = self.root.geometry()
+        self.settings["thumb_size"] = self.size_var.get()
+        self.settings["sort"] = self.current_sort()
+        paths.save_settings(self.settings)
+        if not self._tag_write_q.empty():
+            if not messagebox.askyesno(APP_TITLE, "파일에 태그를 쓰는 중이에요. 그래도 끝낼까요?\n(태그는 프로그램에 저장되어 있어요)"):
+                return
+        self.root.destroy()
+
+
+# =============================================================================== organize dialog
+class OrganizeDialog(tk.Toplevel):
+    def __init__(self, app: App, kind: str, selected_only: bool = False):
+        super().__init__(app.root)
+        self.app, self.kind = app, kind
+        self.title("1단계: 날짜별 정리" if kind == "date" else "2단계: 인물별 정리")
+        self.transient(app.root)
+        self.resizable(False, False)
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+
+        if kind == "date":
+            n_vis, n_sel = len(app.grid.ids), len(app.grid.selected)
+            self.scope = tk.StringVar(value="selected" if selected_only and n_sel else "visible")
+            ttk.Label(f, text="정리할 사진", font=("", 10, "bold")).grid(row=0, column=0, sticky="w")
+            ttk.Radiobutton(f, text=f"지금 보이는 사진 {n_vis:,}장", value="visible",
+                            variable=self.scope).grid(row=1, column=0, columnspan=3, sticky="w")
+            rb = ttk.Radiobutton(f, text=f"선택한 사진 {n_sel:,}장", value="selected", variable=self.scope)
+            rb.grid(row=2, column=0, columnspan=3, sticky="w")
+            if not n_sel:
+                rb.configure(state="disabled")
+            ttk.Label(f, text="폴더 구조", font=("", 10, "bold")).grid(row=3, column=0, sticky="w", pady=(10, 0))
+            self.pattern = tk.StringVar(value=organize.PATTERNS["year_month"][0])
+            ttk.Combobox(f, textvariable=self.pattern, state="readonly", width=34,
+                         values=[v[0] for v in organize.PATTERNS.values()]).grid(row=4, column=0, columnspan=3,
+                                                                                  sticky="w")
+        else:
+            ttk.Label(f, text="정리할 인물 (여러 명 고르기: Ctrl+클릭)", font=("", 10, "bold")).grid(
+                row=0, column=0, columnspan=3, sticky="w")
+            self.people = tk.Listbox(f, selectmode="extended", height=8, exportselection=False)
+            self.people.grid(row=1, column=0, columnspan=3, sticky="we", rowspan=4)
+            self.persons = app.lib.persons()
+            for _, name, n in self.persons:
+                self.people.insert("end", f"{name}  ({n:,}장)")
+            if not self.persons:
+                self.people.insert("end", "아직 이름 붙인 인물이 없어요. ‘인물’에서 먼저 이름을 붙여 주세요.")
+                self.people.configure(state="disabled")
+
+        ttk.Label(f, text="어디로", font=("", 10, "bold")).grid(row=5, column=0, sticky="w", pady=(10, 0))
+        self.target = tk.StringVar(value=app.settings.get("last_target", ""))
+        ttk.Entry(f, textvariable=self.target, width=40).grid(row=6, column=0, columnspan=2, sticky="we")
+        ttk.Button(f, text="찾아보기…", command=self._browse).grid(row=6, column=2, padx=(4, 0))
+
+        ttk.Label(f, text="방법", font=("", 10, "bold")).grid(row=7, column=0, sticky="w", pady=(10, 0))
+        self.mode = tk.StringVar(value="copy")
+        ttk.Radiobutton(f, text="복사 (원본은 그대로, 추천)", value="copy", variable=self.mode,
+                        command=self._mode_changed).grid(row=8, column=0, columnspan=3, sticky="w")
+        ttk.Radiobutton(f, text="이동 (원본 위치에서 옮김)", value="move", variable=self.mode,
+                        command=self._mode_changed).grid(row=9, column=0, columnspan=3, sticky="w")
+        self.add_root = tk.BooleanVar(value=False)
+        self.add_root_cb = ttk.Checkbutton(f, text="복사한 사진도 목록에 추가하기 (태그·인물 정보도 함께 복사)",
+                                           variable=self.add_root)
+        self.add_root_cb.grid(row=10, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(f, text="같은 이름의 파일이 있으면 덮어쓰지 않고 이름 뒤에 _1, _2를 붙여요.",
+                  foreground="#666").grid(row=11, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        self.preview = tk.Text(f, height=7, width=60, wrap="none", background="#fafafa")
+        self.preview.grid(row=12, column=0, columnspan=3, pady=(8, 0))
+        self.preview.insert("end", "‘미리 보기’를 누르면 어디로 정리될지 보여 드려요.")
+        self.preview.configure(state="disabled")
+        self.progress = ttk.Progressbar(f, length=300)
+        self.progress.grid(row=13, column=0, columnspan=3, sticky="we", pady=(8, 0))
+        btns = ttk.Frame(f)
+        btns.grid(row=14, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="미리 보기", command=self.make_plan).pack(side="left")
+        self.run_btn = ttk.Button(btns, text="정리 시작", command=self.run)
+        self.run_btn.pack(side="left", padx=6)
+        ttk.Button(btns, text="닫기", command=self.destroy).pack(side="left")
+        self.plan: list[organize.Item] = []
+        self.grab_set()
+
+    def _browse(self):
+        d = filedialog.askdirectory(title="정리할 폴더 고르기", parent=self)
+        if d:
+            self.target.set(d)
+
+    def _mode_changed(self):
+        self.add_root_cb.configure(state="normal" if self.mode.get() == "copy" else "disabled")
+
+    def _photos(self):
+        lib, grid = self.app.lib, self.app.grid
+        if self.kind == "date":
+            ids = grid.selected_in_order() if self.scope.get() == "selected" else list(grid.ids)
+            return lib.get_photos(ids)
+        chosen = [self.persons[i] for i in self.people.curselection()] if self.persons else []
+        out = {}
+        for _, name, _ in chosen:
+            out[name] = lib.get_photos(lib.search(person=name, sort="taken_asc"))
+        return out
+
+    def make_plan(self) -> bool:
+        target = self.target.get().strip()
+        if not target:
+            messagebox.showwarning(APP_TITLE, "정리할 폴더를 골라 주세요.", parent=self)
+            return False
+        if self.kind == "date":
+            key = next(k for k, v in organize.PATTERNS.items() if v[0] == self.pattern.get())
+            self.plan = organize.plan_by_date(self._photos(), target, key)
+        else:
+            people = self._photos()
+            if not people:
+                messagebox.showwarning(APP_TITLE, "정리할 인물을 골라 주세요.", parent=self)
+                return False
+            self.plan = organize.plan_by_person(people, target)
+        self.preview.configure(state="normal")
+        self.preview.delete("1.0", "end")
+        verb = "복사" if self.mode.get() == "copy" else "이동"
+        self.preview.insert("end", f"{len(self.plan):,}장을 {verb}해요.\n\n")
+        for it in self.plan[:6]:
+            self.preview.insert("end", f"{os.path.basename(it.src)}  →  {os.path.relpath(it.dst, target)}\n")
+        if len(self.plan) > 6:
+            self.preview.insert("end", f"… 외 {len(self.plan) - 6:,}장\n")
+        self.preview.configure(state="disabled")
+        return True
+
+    def run(self):
+        if not self.make_plan() or not self.plan:
+            return
+        target = self.target.get().strip()
+        mode = self.mode.get()
+        if mode == "move":
+            if not messagebox.askyesno(APP_TITLE, f"{len(self.plan):,}장을 원래 위치에서\n{target}\n으로 옮길까요?\n\n"
+                                       "옮긴 뒤에는 원래 폴더에 사진이 남지 않아요. 확인하고 진행해 주세요.",
+                                       icon="warning", parent=self):
+                return
+        self.app.settings["last_target"] = target
+        self.run_btn.configure(state="disabled")
+        plan = self.plan
+        lib = self.app.lib
+        add_root = self.add_root.get()
+
+        def prog(i, n):
+            self.app.worker.ui(lambda: self.progress.configure(maximum=n, value=i))
+
+        def work():
+            res = organize.execute(plan, mode, prog)
+            if mode == "move" or add_root:
+                lib.add_root(target)
+            for it in res.done:
+                if mode == "move":
+                    st = os.stat(it.dst)
+                    lib.update_file_state(it.photo_id, it.dst, st.st_size, st.st_mtime,
+                                          scanner.fingerprint(it.dst, st.st_size))
+                elif add_root:
+                    lib.clone_photo(it.photo_id, it.dst)
+            return res
+
+        def done(res):
+            msg = f"{len(res.done):,}장을 {'복사' if mode == 'copy' else '이동'}했어요."
+            if res.skipped:
+                msg += f"\n건너뛴 사진 {len(res.skipped):,}장 (원본이 없음)"
+            if res.failed:
+                msg += f"\n실패 {len(res.failed):,}장 (원본은 그대로):\n" + "\n".join(
+                    f"- {os.path.basename(it.src)}: {why}" for it, why in res.failed[:5])
+            messagebox.showinfo(APP_TITLE, msg, parent=self)
+            self.app.refresh_sidebar()
+            self.app.refresh_photos(True)
+            if res.done:
+                open_in_explorer(res.done[0].dst)
+            self.destroy()
+
+        self.app.worker.run(work, done)
+
+
+# =============================================================================== settings
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, app: App):
+        super().__init__(app.root)
+        self.app = app
+        self.title("설정")
+        self.transient(app.root)
+        self.resizable(False, False)
+        f = ttk.Frame(self, padding=16)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="태그 저장 방식", font=("", 10, "bold")).pack(anchor="w")
+        self.storage = tk.StringVar(value=app.settings.get("tag_storage", tagsync.DB_AND_FILE))
+        ttk.Radiobutton(f, value=tagsync.DB_AND_FILE, variable=self.storage,
+                        text="데이터베이스 + 사진 파일 (JPEG)").pack(anchor="w", pady=(4, 0))
+        ttk.Label(f, foreground="#666", wraplength=420, justify="left",
+                  text="윈도우 탐색기의 ‘태그’ 칸과 검색(태그:가족)에서도 보이고, 다른 PC로 옮겨도 태그가 남아요. "
+                       "사진 화질은 그대로이고 파일 안의 메타데이터만 바뀌어요.").pack(anchor="w", padx=(22, 0))
+        ttk.Radiobutton(f, value=tagsync.DB_ONLY, variable=self.storage,
+                        text="데이터베이스만").pack(anchor="w", pady=(8, 0))
+        ttk.Label(f, foreground="#666", wraplength=420, justify="left",
+                  text="원본 파일을 전혀 바꾸지 않아요. 태그는 이 프로그램에서만 보여요.").pack(anchor="w", padx=(22, 0))
+
+        ttk.Label(f, text="인물 분석", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
+        row = ttk.Frame(f)
+        row.pack(anchor="w", pady=2)
+        ttk.Label(row, text="후보 묶기 기준 (높을수록 엄격)").pack(side="left")
+        self.group_t = tk.DoubleVar(value=float(app.settings["group_threshold"]))
+        ttk.Spinbox(row, from_=0.25, to=0.8, increment=0.01, textvariable=self.group_t, width=6).pack(side="left", padx=6)
+        row = ttk.Frame(f)
+        row.pack(anchor="w", pady=2)
+        ttk.Label(row, text="자동 추천 기준 (높을수록 엄격)").pack(side="left")
+        self.sug_t = tk.DoubleVar(value=float(app.settings["suggest_threshold"]))
+        ttk.Spinbox(row, from_=0.25, to=0.8, increment=0.01, textvariable=self.sug_t, width=6).pack(side="left", padx=6)
+
+        btns = ttk.Frame(f)
+        btns.pack(anchor="e", pady=(16, 0))
+        ttk.Button(btns, text="저장", command=self.save).pack(side="left")
+        ttk.Button(btns, text="취소", command=self.destroy).pack(side="left", padx=(6, 0))
+        self.grab_set()
+
+    def save(self):
+        app = self.app
+        old = app.settings.get("tag_storage", tagsync.DB_AND_FILE)
+        new = self.storage.get()
+        try:
+            app.settings["group_threshold"] = round(float(self.group_t.get()), 2)
+            app.settings["suggest_threshold"] = round(float(self.sug_t.get()), 2)
+        except (tk.TclError, ValueError):
+            pass
+        app.settings["tag_storage"] = new
+        paths.save_settings(app.settings)
+        self.destroy()
+        app.update_status()
+        if old == tagsync.DB_ONLY and new == tagsync.DB_AND_FILE:
+            ids = tagsync.jpeg_ids(app.lib)
+            if ids and messagebox.askyesno(APP_TITLE, f"지금까지 단 태그를 사진 파일에도 쓸까요?\n\nJPEG 사진 {len(ids):,}장에 써요. 화질은 바뀌지 않아요."):
+                app._tag_write_q.put(ids)
+
+
+# =============================================================================== people window
+class PeopleWindow(tk.Toplevel):
+    FACE = 72
+
+    def __init__(self, app: App):
+        super().__init__(app.root)
+        self.app = app
+        self.title("인물 (2단계)")
+        self.geometry("980x720")
+        self._imgs: dict[int, ImageTk.PhotoImage] = {}
+        self._crop_q: "queue.LifoQueue[tuple]" = queue.LifoQueue()
+        self._crop_waiters: dict[int, list] = {}
+        self._crop_dir = paths.cache_dir().parent / "faces"
+        self._crop_dir.mkdir(parents=True, exist_ok=True)
+        self._alive = True
+        for _ in range(2):
+            threading.Thread(target=self._crop_worker, daemon=True).start()
+
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+        self.analyze_btn = ttk.Button(top, text="인물 분석 시작", command=self.toggle_analyze)
+        self.analyze_btn.pack(side="left")
+        self.progress = ttk.Progressbar(top, length=220)
+        self.progress.pack(side="left", padx=8)
+        self.progress_label = ttk.Label(top, text="")
+        self.progress_label.pack(side="left")
+        ttk.Button(top, text="후보 다시 묶기", command=self.load_groups).pack(side="right")
+
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.cand = ScrollFrame(self.nb)
+        self.nb.add(self.cand, text="인물 후보 (이름 붙이기)")
+        pf = ttk.Frame(self.nb)
+        self.nb.add(pf, text="이름 붙인 인물")
+        left = ttk.Frame(pf)
+        left.pack(side="left", fill="y", padx=(0, 8), pady=8)
+        self.plist = tk.Listbox(left, width=24, exportselection=False)
+        self.plist.pack(fill="y", expand=True)
+        self.plist.bind("<<ListboxSelect>>", lambda e: self.show_person())
+        pb = ttk.Frame(left)
+        pb.pack(fill="x", pady=4)
+        ttk.Button(pb, text="이름 바꾸기", command=self.rename_person).pack(side="left")
+        ttk.Button(pb, text="삭제", command=self.delete_person).pack(side="left", padx=4)
+        ttk.Button(left, text="이 인물 사진 보기", command=self.show_person_photos).pack(fill="x")
+        self.pdetail = ScrollFrame(pf)
+        self.pdetail.pack(side="left", fill="both", expand=True, pady=8)
+
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.update_progress()
+        self.load_groups()
+        self.load_people()
+
+    def close(self):
+        self._alive = False
+        self.destroy()
+
+    # ----------------------------------------------------------------- face crops
+    def _crop_worker(self):
+        while True:
+            fid, path, box = self._crop_q.get()
+            if not self._alive:
+                continue
+            out = self._crop_dir / f"{fid}.jpg"
+            im = None
+            try:
+                if out.exists():
+                    im = Image.open(out).convert("RGB")
+                else:
+                    im = thumbs.face_crop(path, box, self.FACE)
+                    if im is not None:
+                        im.save(out, "JPEG", quality=88)
+            except Exception:
+                im = None
+            if im is None:
+                im = Image.new("RGB", (self.FACE, self.FACE), "#ccc")
+            self.app.worker.ui(lambda fid=fid, im=im: self._got_crop(fid, im))
+
+    def _got_crop(self, fid, im):
+        if not self._alive or not self.winfo_exists():
+            return
+        self._imgs[fid] = ImageTk.PhotoImage(im)
+        for lbl in self._crop_waiters.pop(fid, []):
+            try:
+                lbl.configure(image=self._imgs[fid])
+            except tk.TclError:
+                pass
+
+    def face_label(self, parent, row, **kw) -> tk.Label:
+        lbl = tk.Label(parent, width=self.FACE, height=self.FACE, background="#ddd", bd=2, relief="flat", **kw)
+        fid = row["id"]
+        if fid in self._imgs:
+            lbl.configure(image=self._imgs[fid])
+        else:
+            lbl.configure(image=self._blank())
+            self._crop_waiters.setdefault(fid, []).append(lbl)
+            self._crop_q.put((fid, row["path"], (row["x"], row["y"], row["w"], row["h"])))
+        return lbl
+
+    def _blank(self):
+        if not hasattr(self, "_blank_img"):
+            self._blank_img = ImageTk.PhotoImage(Image.new("RGB", (self.FACE, self.FACE), "#e4e4e4"))
+        return self._blank_img
+
+    # ----------------------------------------------------------------- analysis
+    def toggle_analyze(self):
+        if self.app.busy.get("faces"):
+            self.app.stop_faces()
+            self.analyze_btn.configure(text="멈추는 중…", state="disabled")
+            return
+        self.analyze_btn.configure(text="멈추기")
+
+        def prog(i, n):
+            if self.winfo_exists():
+                self.progress.configure(maximum=n, value=i)
+                self.progress_label.configure(text=f"분석 중 {i:,}/{n:,}장")
+
+        def done():
+            if self.winfo_exists():
+                self.analyze_btn.configure(text="인물 분석 시작", state="normal")
+                self.update_progress()
+                self.load_groups()
+                self.load_people()
+
+        self.app.analyze_faces(prog, done)
+
+    def update_progress(self):
+        d, t = self.app.lib.face_progress()
+        self.progress.configure(maximum=max(t, 1), value=d)
+        nf = self.app.lib.q("SELECT COUNT(*) FROM faces")[0][0]
+        self.progress_label.configure(text=f"{d:,}/{t:,}장 분석됨 · 얼굴 {nf:,}개")
+        if self.app.busy.get("faces"):
+            self.analyze_btn.configure(text="멈추기")
+
+    # ----------------------------------------------------------------- candidates
+    def load_groups(self, show_all=False):
+        self.cand.clear()
+        lib = self.app.lib
+        rows = lib.face_rows("f.status='none'")
+        inner = self.cand.inner
+        if not rows:
+            d, t = lib.face_progress()
+            msg = ("‘인물 분석 시작’을 누르면 사진에서 얼굴을 찾아요. 시간이 걸릴 수 있고, 중간에 멈춰도 다음에 이어서 해요."
+                   if d < t else "이름이 없는 얼굴이 없어요.")
+            ttk.Label(inner, text=msg, padding=20, wraplength=700).pack(anchor="w")
+            return
+        groups = faces.group_faces(rows, float(self.app.settings["group_threshold"]))
+        by_id = {r["id"]: r for r in rows}
+        multi = [g for g in groups if len(g) >= 2]
+        singles = [g for g in groups if len(g) == 1]
+        ttk.Label(inner, text=f"닮은 얼굴끼리 묶었어요. 묶음에 이름을 붙이면 그 사람으로 저장돼요. "
+                              f"다른 사람 얼굴은 눌러서 빨간 테두리로 표시한 뒤 이름을 붙이면 빠져요.",
+                  wraplength=860, padding=(4, 4)).pack(anchor="w")
+        show = groups if show_all else multi[:40]
+        for gi, g in enumerate(show):
+            self._group_row(inner, gi + 1, [by_id[f] for f in g])
+        rest = len(groups) - len(show)
+        if rest > 0 and not show_all:
+            ttk.Button(inner, text=f"나머지 {rest:,}묶음 더 보기 (한 장뿐인 얼굴 {len(singles):,}개 포함)",
+                       command=lambda: self.load_groups(True)).pack(anchor="w", pady=8, padx=4)
+
+    def _group_row(self, parent, n, rows):
+        box = ttk.LabelFrame(parent, text=f"후보 {n} · 얼굴 {len(rows):,}개", padding=6)
+        box.pack(fill="x", padx=4, pady=4)
+        strip = ttk.Frame(box)
+        strip.pack(fill="x")
+        excluded: set[int] = set()
+        shown = rows[:14]
+        for r in shown:
+            lbl = self.face_label(strip, r, cursor="hand2")
+            lbl.pack(side="left", padx=2)
+
+            def toggle(e, fid=r["id"], lbl=lbl):
+                if fid in excluded:
+                    excluded.discard(fid)
+                    lbl.configure(background="#ddd", relief="flat")
+                else:
+                    excluded.add(fid)
+                    lbl.configure(background="#d33", relief="solid")
+
+            lbl.bind("<Button-1>", toggle)
+        if len(rows) > len(shown):
+            ttk.Label(strip, text=f"+{len(rows) - len(shown):,}").pack(side="left", padx=6)
+        btns = ttk.Frame(box)
+        btns.pack(fill="x", pady=(4, 0))
+        ttk.Button(btns, text="이름 붙이기…",
+                   command=lambda: self.name_group([r["id"] for r in rows if r["id"] not in excluded])
+                   ).pack(side="left")
+        ttk.Button(btns, text="사진 보기",
+                   command=lambda: self.show_photos({r["photo_id"] for r in rows}, "인물 후보")).pack(side="left", padx=4)
+
+    def ask_name(self, title) -> Optional[str]:
+        names = [n for _, n, _ in self.app.lib.persons()]
+        dlg = tk.Toplevel(self)
+        dlg.title(title)
+        dlg.transient(self)
+        ttk.Label(dlg, text="이름 (이미 있는 이름을 고르면 그 사람에 더해져요)", padding=(12, 12, 12, 4)).pack(anchor="w")
+        var = tk.StringVar()
+        cb = ttk.Combobox(dlg, textvariable=var, values=names, width=30)
+        cb.pack(padx=12)
+        cb.focus_set()
+        result = {"v": None}
+
+        def ok(e=None):
+            result["v"] = clean_tag(var.get()) or None
+            dlg.destroy()
+
+        b = ttk.Frame(dlg, padding=12)
+        b.pack(anchor="e")
+        ttk.Button(b, text="확인", command=ok).pack(side="left")
+        ttk.Button(b, text="취소", command=dlg.destroy).pack(side="left", padx=(6, 0))
+        cb.bind("<Return>", ok)
+        dlg.grab_set()
+        self.wait_window(dlg)
+        return result["v"]
+
+    def name_group(self, face_ids):
+        if not face_ids:
+            return
+        name = self.ask_name("이름 붙이기")
+        if not name:
+            return
+        lib = self.app.lib
+        pid = lib.person_id(name)
+        lib.set_face_person(face_ids, pid, "confirmed")
+        self.after_change()
+
+    def after_change(self):
+        faces.refresh_suggestions(self.app.lib, float(self.app.settings["suggest_threshold"]))
+        self.load_groups()
+        self.load_people()
+        self.app.refresh_sidebar()
+        self.app.show_selection()
+
+    # ----------------------------------------------------------------- people
+    def load_people(self):
+        sel = self.plist.curselection()
+        self.persons = self.app.lib.persons()
+        self.plist.delete(0, "end")
+        for _, name, n in self.persons:
+            sug = self.app.lib.q("SELECT COUNT(*) FROM faces f JOIN persons p ON p.id=f.person_id "
+                                 "WHERE p.name=? AND f.status='suggested'", (name,))[0][0]
+            self.plist.insert("end", f"{name} ({n:,}장)" + (f" · 추천 {sug}" if sug else ""))
+        if sel and sel[0] < len(self.persons):
+            self.plist.selection_set(sel[0])
+        elif self.persons:
+            self.plist.selection_set(0)
+        self.show_person()
+
+    def current_person(self):
+        sel = self.plist.curselection()
+        return self.persons[sel[0]] if sel and sel[0] < len(self.persons) else None
+
+    def show_person(self):
+        self.pdetail.clear()
+        inner = self.pdetail.inner
+        p = self.current_person()
+        if not p:
+            ttk.Label(inner, text="‘인물 후보’ 탭에서 얼굴 묶음에 이름을 붙이면 여기에 나와요.", padding=20).pack(anchor="w")
+            return
+        pid, name, _ = p
+        lib = self.app.lib
+        sug = lib.face_rows("f.person_id=? AND f.status='suggested'", (pid,))
+        conf = lib.face_rows("f.person_id=? AND f.status='confirmed'", (pid,))
+        if sug:
+            box = ttk.LabelFrame(inner, text=f"‘{name}’ 같아요 · 추천 {len(sug):,}개", padding=6)
+            box.pack(fill="x", padx=4, pady=4)
+            ttk.Label(box, text="맞으면 그대로, 아니면 얼굴을 눌러 빨간 테두리로 표시한 뒤 ‘확인’을 누르세요. 표시한 얼굴은 다시 추천하지 않아요.",
+                      wraplength=640, foreground="#555").pack(anchor="w")
+            wrap = ttk.Frame(box)
+            wrap.pack(fill="x")
+            no: set[int] = set()
+            shown = sug[:48]
+            for i, r in enumerate(shown):
+                lbl = self.face_label(wrap, r, cursor="hand2")
+                lbl.grid(row=i // 8, column=i % 8, padx=2, pady=2)
+
+                def toggle(e, fid=r["id"], lbl=lbl):
+                    if fid in no:
+                        no.discard(fid)
+                        lbl.configure(background="#ddd", relief="flat")
+                    else:
+                        no.add(fid)
+                        lbl.configure(background="#d33", relief="solid")
+
+                lbl.bind("<Button-1>", toggle)
+            ttk.Button(box, text=f"확인 (표시 안 한 {len(shown):,}개는 ‘{name}’으로)",
+                       command=lambda: self.confirm(pid, [r["id"] for r in shown], no)).pack(anchor="w", pady=(6, 0))
+        box = ttk.LabelFrame(inner, text=f"‘{name}’ 얼굴 {len(conf):,}개 (잘못 들어간 얼굴은 눌러서 빼기)", padding=6)
+        box.pack(fill="x", padx=4, pady=4)
+        wrap = ttk.Frame(box)
+        wrap.pack(fill="x")
+        for i, r in enumerate(conf[:96]):
+            lbl = self.face_label(wrap, r, cursor="hand2")
+            lbl.grid(row=i // 8, column=i % 8, padx=2, pady=2)
+            lbl.bind("<Button-1>", lambda e, fid=r["id"]: self.remove_face(fid, pid))
+        if len(conf) > 96:
+            ttk.Label(box, text=f"… 외 {len(conf) - 96:,}개").pack(anchor="w")
+
+    def confirm(self, pid, face_ids, rejected):
+        lib = self.app.lib
+        lib.set_face_person([f for f in face_ids if f not in rejected], pid, "confirmed")
+        for f in rejected:
+            lib.reject_face(f, pid)
+        self.after_change()
+
+    def remove_face(self, fid, pid):
+        if messagebox.askyesno(APP_TITLE, "이 얼굴을 이 인물에서 뺄까요?\n다시 이 인물로 추천하지 않아요.", parent=self):
+            self.app.lib.reject_face(fid, pid)
+            self.after_change()
+
+    def rename_person(self):
+        p = self.current_person()
+        if not p:
+            return
+        new = simpledialog.askstring(APP_TITLE, "새 이름 (다른 인물 이름을 쓰면 두 인물이 합쳐져요)",
+                                     initialvalue=p[1], parent=self)
+        if new and clean_tag(new):
+            self.app.lib.rename_person(p[0], new)
+            self.after_change()
+
+    def delete_person(self):
+        p = self.current_person()
+        if p and messagebox.askyesno(APP_TITLE, f"‘{p[1]}’ 인물을 지울까요?\n얼굴은 다시 이름 없는 후보로 돌아가요. 사진은 그대로예요.",
+                                     parent=self):
+            self.app.lib.delete_person(p[0])
+            self.after_change()
+
+    def show_person_photos(self):
+        p = self.current_person()
+        if p:
+            self.app.search_var.set(f'@"{p[1]}"' if " " in p[1] else f"@{p[1]}")
+            self.app.filter, self.app.filter_label = {}, "검색"
+            self.app.refresh_photos(False)
+            self.app.root.lift()
+
+    def show_photos(self, photo_ids, label):
+        app = self.app
+        ids = [i for i in app.lib.search("", sort=app.current_sort()) if i in photo_ids]
+        app.filter_label = label
+        meta = dict(app.grid.meta)
+        if ids:
+            marks = ",".join("?" * len(ids))
+            for r in app.lib.q(f"SELECT id, path, size, mtime, filename, taken_at FROM photos WHERE id IN ({marks})", ids):
+                meta[r[0]] = (r[1], r[2], r[3], r[4], r[5])
+        app.grid.set_photos(ids, meta, keep_selection=False)
+        app.update_status()
+        app.root.lift()
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) == 2 and args[0] == "--selftest":
+        from .selftest import run
+
+        sys.exit(run(args[1]))
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
