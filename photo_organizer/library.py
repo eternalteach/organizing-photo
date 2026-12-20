@@ -57,6 +57,19 @@ CREATE TABLE IF NOT EXISTS face_rejects(
 );
 """
 
+# Version of the database layout, kept in SQLite's user_version. To change the layout later, add a step
+# here (old version -> SQL that brings it to the next one) and bump SCHEMA_VERSION. A database made by a
+# newer version of the program is not opened, so it is never changed by an older one.
+SCHEMA_VERSION = 1
+MIGRATIONS: dict[int, str] = {
+    0: "",  # databases from before versioning already have the version 1 layout
+}
+
+
+class NewerDatabaseError(Exception):
+    pass
+
+
 SORTS = {
     "taken_desc": "p.taken_at DESC, p.filename",
     "taken_asc": "p.taken_at ASC, p.filename",
@@ -102,7 +115,18 @@ class Library:
         self._con = sqlite3.connect(self.db_file, check_same_thread=False, timeout=30)
         self._con.row_factory = sqlite3.Row
         self._con.execute("PRAGMA foreign_keys=ON")
+        # overwrite deleted data instead of leaving it in free pages (face data, removed tags)
+        self._con.execute("PRAGMA secure_delete=ON")
+        version = self._con.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            self._con.close()
+            raise NewerDatabaseError(f"database version {version} is newer than this program ({SCHEMA_VERSION})")
         self._con.executescript(SCHEMA)
+        while version < SCHEMA_VERSION:
+            if MIGRATIONS[version]:
+                self._con.executescript(MIGRATIONS[version])
+            version += 1
+            self._con.execute(f"PRAGMA user_version={int(version)}")
         self._con.commit()
 
     def close(self) -> None:
@@ -497,6 +521,9 @@ class Library:
             c.execute("DELETE FROM faces")
             c.execute("DELETE FROM persons")
             c.execute("UPDATE photos SET faces_done=0")
+        with self._lock:
+            self._con.execute("VACUUM")  # shrink the file so nothing of the deleted faces is left in it
+            self._con.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # and nothing in the write-ahead log
 
     def face_progress(self) -> tuple[int, int]:
         r = self.q("SELECT SUM(faces_done), COUNT(*) FROM photos WHERE missing=0")[0]

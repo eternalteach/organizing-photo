@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ from typing import Callable, Optional
 from PIL import Image, ImageTk
 
 from . import __version__, faces, filetags, mapview, organize, paths, scanner, tagsync, thumbs
-from .library import Library, clean_tag
+from .library import NewerDatabaseError, Library, clean_tag
 
 APP_TITLE = "사진정리"
 SORT_LABELS = OrderedDict([
@@ -69,6 +70,17 @@ class Worker:
         t = threading.Thread(target=target, daemon=True)
         t.start()
         return t
+
+
+MAP_TILES_QUESTION = (
+    "지도 배경 그림을 인터넷의 OpenStreetMap 서버에서 받을까요?\n\n"
+    "지도는 사진을 찍은 곳에 맞춰 열리기 때문에, 그 지역의 지도 그림을 받으면서 "
+    "사진을 찍은 대략적인 지역과 이 PC의 인터넷 주소가 그 서버에 전달돼요. 사진이나 파일 이름은 보내지 않아요.\n\n"
+    "‘아니요’를 고르면 배경 없이 핀만 보여요. 설정에서 언제든 바꿀 수 있어요.")
+
+
+def root_paths(lib) -> list[str]:
+    return [path for _id, path in lib.roots()]
 
 
 def open_in_explorer(path: str) -> None:
@@ -587,7 +599,11 @@ class Viewer(tk.Toplevel):
 class App:
     def __init__(self, root: tk.Tk, db_file: Optional[Path] = None):
         self.root = root
-        self.settings = paths.load_settings()
+        self.settings, self._settings_broken = paths.load_settings()
+        if self._settings_broken or self.settings.get("tag_storage") not in (None, tagsync.DB_AND_FILE, tagsync.DB_ONLY):
+            # never fall back to writing into photo files when we can't tell what the user chose
+            self._settings_broken = True
+            self.settings["tag_storage"] = tagsync.DB_ONLY
         self.settings.setdefault("tag_storage", tagsync.DB_AND_FILE)
         self.settings.setdefault("group_threshold", faces.DEFAULT_GROUP_THRESHOLD)
         self.settings.setdefault("suggest_threshold", faces.DEFAULT_SUGGEST_THRESHOLD)
@@ -616,6 +632,10 @@ class App:
         self.refresh_photos(keep_selection=False)
         if not self.lib.roots():
             self.root.after(300, self._first_run)
+        if self._settings_broken:
+            self.root.after(400, lambda: messagebox.showwarning(
+                APP_TITLE, "설정 파일을 읽지 못했어요.\n\n안전을 위해 태그는 당분간 데이터베이스에만 저장하고, 사진 파일은 바꾸지 않아요.\n"
+                           "설정 → 설정…에서 태그 저장 방식을 다시 골라 주세요."))
 
     # ----------------------------------------------------------------- setup
     def _style(self):
@@ -722,7 +742,7 @@ class App:
         self.grid.on_context = self._grid_menu
         self.grid.on_photos_changed = self._photos_changed
         self.center.add(self.grid, text="  사진  ")
-        self.map = mapview.MapView(self.center, paths.tile_dir())
+        self.map = mapview.MapView(self.center, paths.tile_dir(), online=self.settings.get("map_tiles") is True)
         self.map.on_pick = self._map_pick
         self.map.on_open = self.open_viewer
         self.map.empty_text = ("지금 보이는 사진 중에 위치 정보가 있는 사진이 없어요.\n"
@@ -1127,6 +1147,10 @@ class App:
 
     def _map_tab_changed(self):
         if self.map_visible():
+            if self.settings.get("map_tiles") is None:
+                self.settings["map_tiles"] = messagebox.askyesno(APP_TITLE, MAP_TILES_QUESTION)
+                paths.save_settings(self.settings)
+                self.map.set_online(self.settings["map_tiles"])
             self._update_map()
         else:
             self.update_status()
@@ -1200,6 +1224,7 @@ class App:
     def clear_faces(self):
         if messagebox.askyesno(APP_TITLE, "얼굴 분석 결과와 인물 이름을 모두 지울까요?\n\n사진 파일과 태그는 그대로예요. 다시 분석할 수 있어요."):
             self.lib.clear_faces()
+            shutil.rmtree(paths.faces_dir(), ignore_errors=True)  # cached face pictures
             self.refresh_sidebar()
 
     # ----------------------------------------------------------------- misc
@@ -1321,6 +1346,10 @@ class OrganizeDialog(tk.Toplevel):
         if not target:
             messagebox.showwarning(APP_TITLE, "정리할 폴더를 골라 주세요.", parent=self)
             return False
+        problem = organize.target_problem(target, [])
+        if problem:
+            messagebox.showwarning(APP_TITLE, problem[1], parent=self)
+            return False
         if self.kind == "date":
             key = next(k for k, v in organize.PATTERNS.items() if v[0] == self.pattern.get())
             self.plan = organize.plan_by_date(self._photos(), target, key)
@@ -1346,6 +1375,10 @@ class OrganizeDialog(tk.Toplevel):
             return
         target = self.target.get().strip()
         mode = self.mode.get()
+        problem = organize.target_problem(target, root_paths(self.app.lib))
+        if problem and problem[0] == "warn" and mode == "copy" and not messagebox.askyesno(
+                APP_TITLE, problem[1], icon="warning", parent=self):
+            return
         if mode == "move":
             if not messagebox.askyesno(APP_TITLE, f"{len(self.plan):,}장을 원래 위치에서\n{target}\n으로 옮길까요?\n\n"
                                        "옮긴 뒤에는 원래 폴더에 사진이 남지 않아요. 확인하고 진행해 주세요.",
@@ -1361,17 +1394,23 @@ class OrganizeDialog(tk.Toplevel):
             self.app.worker.ui(lambda: self.progress.configure(maximum=n, value=i))
 
         def work():
-            res = organize.execute(plan, mode, prog)
-            if mode == "move" or add_root:
-                lib.add_root(target)
-            for it in res.done:
-                if mode == "move":
-                    st = os.stat(it.dst)
-                    lib.update_file_state(it.photo_id, it.dst, st.st_size, st.st_mtime,
-                                          scanner.fingerprint(it.dst, st.st_size))
-                elif add_root:
-                    lib.clone_photo(it.photo_id, it.dst)
-            return res
+            if not tagsync.FILE_LOCK.acquire(blocking=False):
+                self.app.worker.ui(lambda: self.app.task_var.set("파일에 태그 쓰기가 끝나면 정리를 시작해요"))
+                tagsync.FILE_LOCK.acquire()
+            try:  # no tag writing while files are copied or moved, and paths are updated in the DB
+                res = organize.execute(plan, mode, prog)
+                if mode == "move" or add_root:
+                    lib.add_root(target)
+                for it in res.done:
+                    if mode == "move":
+                        st = os.stat(it.dst)
+                        lib.update_file_state(it.photo_id, it.dst, st.st_size, st.st_mtime,
+                                              scanner.fingerprint(it.dst, st.st_size))
+                    elif add_root:
+                        lib.clone_photo(it.photo_id, it.dst)
+                return res
+            finally:
+                tagsync.FILE_LOCK.release()
 
         def done(res):
             msg = f"{len(res.done):,}장을 {'복사' if mode == 'copy' else '이동'}했어요."
@@ -1406,11 +1445,19 @@ class SettingsDialog(tk.Toplevel):
                         text="데이터베이스 + 사진 파일 (JPEG)").pack(anchor="w", pady=(4, 0))
         ttk.Label(f, foreground="#666", wraplength=420, justify="left",
                   text="윈도우 탐색기의 ‘태그’ 칸과 검색(태그:가족)에서도 보이고, 다른 PC로 옮겨도 태그가 남아요. "
-                       "사진 화질은 그대로이고 파일 안의 메타데이터만 바뀌어요.").pack(anchor="w", padx=(22, 0))
+                       "사진 화질은 그대로이고 파일 안의 메타데이터만 바뀌어요. "
+                       "사진을 다른 사람에게 보내면 파일에 쓴 태그도 함께 전달돼요.").pack(anchor="w", padx=(22, 0))
         ttk.Radiobutton(f, value=tagsync.DB_ONLY, variable=self.storage,
                         text="데이터베이스만").pack(anchor="w", pady=(8, 0))
         ttk.Label(f, foreground="#666", wraplength=420, justify="left",
                   text="원본 파일을 전혀 바꾸지 않아요. 태그는 이 프로그램에서만 보여요.").pack(anchor="w", padx=(22, 0))
+
+        ttk.Label(f, text="지도", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
+        self.map_tiles = tk.BooleanVar(value=app.settings.get("map_tiles") is True)
+        ttk.Checkbutton(f, variable=self.map_tiles, text="지도 배경 그림 받기 (OpenStreetMap)").pack(anchor="w", pady=(4, 0))
+        ttk.Label(f, foreground="#666", wraplength=420, justify="left",
+                  text="켜면 보고 있는 지역의 지도 그림을 인터넷에서 받아요. 사진을 찍은 대략적인 지역과 이 PC의 인터넷 주소가 "
+                       "OpenStreetMap 서버에 전달돼요. 끄면 이미 받아 둔 그림과 핀만 보여요.").pack(anchor="w", padx=(22, 0))
 
         ttk.Label(f, text="인물 분석", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
         row = ttk.Frame(f)
@@ -1440,7 +1487,10 @@ class SettingsDialog(tk.Toplevel):
         except (tk.TclError, ValueError):
             pass
         app.settings["tag_storage"] = new
-        paths.save_settings(app.settings)
+        app.settings["map_tiles"] = bool(self.map_tiles.get())
+        app.map.set_online(app.settings["map_tiles"])
+        if not paths.save_settings(app.settings):
+            messagebox.showwarning(APP_TITLE, "설정을 저장하지 못했어요. 프로그램을 다시 켜면 이전 설정으로 돌아갈 수 있어요.", parent=self)
         self.destroy()
         app.update_status()
         if old == tagsync.DB_ONLY and new == tagsync.DB_AND_FILE:
@@ -1461,8 +1511,7 @@ class PeopleWindow(tk.Toplevel):
         self._imgs: dict[int, ImageTk.PhotoImage] = {}
         self._crop_q: "queue.LifoQueue[tuple]" = queue.LifoQueue()
         self._crop_waiters: dict[int, list] = {}
-        self._crop_dir = paths.cache_dir().parent / "faces"
-        self._crop_dir.mkdir(parents=True, exist_ok=True)
+        self._crop_dir = paths.faces_dir()
         self._alive = True
         for _ in range(2):
             threading.Thread(target=self._crop_worker, daemon=True).start()
@@ -1519,6 +1568,7 @@ class PeopleWindow(tk.Toplevel):
                 else:
                     im = thumbs.face_crop(path, box, self.FACE)
                     if im is not None:
+                        out.parent.mkdir(parents=True, exist_ok=True)
                         im.save(out, "JPEG", quality=88)
             except Exception:
                 im = None
@@ -1811,5 +1861,12 @@ def main(argv=None):
         except Exception:
             pass
     root = tk.Tk()
-    App(root)
+    try:
+        App(root)
+    except NewerDatabaseError:
+        root.withdraw()
+        messagebox.showerror(APP_TITLE, "사진 데이터베이스가 이 프로그램보다 새 버전에서 만들어졌어요.\n"
+                                        "데이터를 지키기 위해 열지 않았어요. 최신 버전으로 실행해 주세요.")
+        root.destroy()
+        return
     root.mainloop()

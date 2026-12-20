@@ -22,6 +22,15 @@ def thumb_path(cache_dir: Path, path: str, size: int, mtime: float) -> Path:
     return Path(cache_dir) / key[:2] / f"{key}.jpg"
 
 
+# Refuse to decode more pixels than this (after JPEG's reduced-size decoding). A specially made PNG or
+# TIFF can claim a huge size and use up all memory when decoded; real photos are far below this.
+MAX_DECODE_PIXELS = 200_000_000
+
+
+class TooLargeImage(Exception):
+    pass
+
+
 def open_oriented(path: str, max_side: Optional[int] = None) -> Image.Image:
     """Open an image rotated upright, decoded at reduced size when possible.
 
@@ -30,6 +39,9 @@ def open_oriented(path: str, max_side: Optional[int] = None) -> Image.Image:
     with Image.open(path) as src:
         if max_side and src.format == "JPEG":
             src.draft("RGB", (max_side, max_side))
+        w, h = src.size
+        if w * h > MAX_DECODE_PIXELS:
+            raise TooLargeImage(f"{w}x{h}")
         src.load()
         im = ImageOps.exif_transpose(src)
         if im is src:

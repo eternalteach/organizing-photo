@@ -21,7 +21,10 @@ try:  # HEIC/HEIF (phone photos). Optional.
 except Exception:  # pragma: no cover - depends on install
     HEIF_OK = False
 
-Image.MAX_IMAGE_PIXELS = None  # big panoramas are fine; we never decode fully during scan
+# Opening a file only reads its header, so the size check at open time is turned off to keep reading
+# metadata of very big panoramas. Decoding is limited instead in thumbs.open_oriented (MAX_DECODE_PIXELS),
+# which every code path that decodes a user's photo goes through.
+Image.MAX_IMAGE_PIXELS = None
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".jpe", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
 if HEIF_OK:

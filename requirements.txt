@@ -1,4 +1,4 @@
-pillow>=10.0
-numpy>=1.24
-opencv-python-headless>=4.8
-pillow-heif>=0.16
+pillow==13.0.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pillow-heif==1.9.0

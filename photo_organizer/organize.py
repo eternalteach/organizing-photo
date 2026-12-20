@@ -1,8 +1,10 @@
 """Copy or move photos into date or person folders. Never overwrites, never deletes on failure."""
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import tempfile
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
@@ -29,10 +31,37 @@ class Result:
     failed: list[tuple[Item, str]] = field(default_factory=list)
 
 
+# Names Windows reserves for devices, with or without an extension ("CON", "nul.txt").
+RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+
+
 def safe_folder_name(name: str) -> str:
     bad = '<>:"/\\|?*'
-    cleaned = "".join("_" if ch in bad or ord(ch) < 32 else ch for ch in name).strip().rstrip(".")
+    cleaned = "".join("_" if ch in bad or ord(ch) < 32 else ch for ch in name).strip().rstrip(". ")
+    if cleaned.split(".")[0].strip().upper() in RESERVED_NAMES:
+        cleaned += "_"
     return cleaned or "이름없음"
+
+
+def _inside(path: str, folder: str) -> bool:
+    path = os.path.normcase(os.path.abspath(path))
+    folder = os.path.normcase(os.path.abspath(folder))
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def target_problem(target: str, roots: Iterable[str]) -> Optional[tuple[str, str]]:
+    """Check the chosen destination folder before organizing.
+
+    Returns None when fine, ("error", message) when it can't be used, or ("warn", message) when the
+    user should confirm (the folder is inside a folder the program already scans).
+    """
+    if not target or not os.path.isabs(target):
+        return "error", "정리할 폴더는 드라이브부터 쓴 전체 경로로 골라 주세요. 예: D:\\사진정리"
+    for r in roots:
+        if _inside(target, r):
+            return "warn", (f"고른 폴더가 이미 등록된 폴더({r}) 안에 있어요.\n"
+                            "복사하면 다음 스캔 때 같은 사진이 한 번 더 목록에 잡혀요. 그래도 여기로 정리할까요?")
+    return None
 
 
 class _Namer:
@@ -105,9 +134,9 @@ def execute(items: list[Item], mode: str = "copy",
             if mode == "move" and _same_device(it.src, os.path.dirname(dst)):
                 os.rename(it.src, dst)  # atomic on the same drive, refuses to overwrite on Windows
             else:
-                _copy_checked(it.src, dst)
+                _copy_checked(it.src, dst, verify_content=(mode == "move"))
                 if mode == "move":
-                    os.remove(it.src)
+                    os.remove(it.src)  # only after the copy was checked byte for byte
             res.done.append(it)
         except Exception as e:
             res.failed.append((it, str(e)))
@@ -123,15 +152,32 @@ def _same_device(a: str, b_dir: str) -> bool:
         return False
 
 
-def _copy_checked(src: str, dst: str) -> None:
-    tmp = dst + ".partial"
+def file_hash(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _copy_checked(src: str, dst: str, verify_content: bool = False) -> None:
+    """Copy to a new hidden temporary file next to dst, check it, then give it its name.
+
+    The temporary file is created exclusively, so it can never overwrite a file that is already there.
+    With verify_content (used before deleting the original in a move) the copy must match byte for byte.
+    """
+    folder = os.path.dirname(dst) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".op_", suffix=".partial", dir=folder)
+    os.close(fd)
     try:
         shutil.copy2(src, tmp)
         if os.path.getsize(tmp) != os.path.getsize(src):
             raise OSError("복사한 파일 크기가 다릅니다")
+        if verify_content and file_hash(tmp) != file_hash(src):
+            raise OSError("복사한 파일 내용이 원본과 다릅니다")
         if os.path.exists(dst):
             raise FileExistsError(dst)
-        os.rename(tmp, dst)
+        os.rename(tmp, dst)  # Windows refuses to rename onto an existing file
     except Exception:
         try:
             os.remove(tmp)

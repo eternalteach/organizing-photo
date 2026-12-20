@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
-".venv\Scripts\python.exe" -m pip install "pyinstaller>=6.0"
+".venv\Scripts\python.exe" -m pip install "pyinstaller==6.22.3"
 if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --name OrganizingPhoto ^
   --add-data "photo_organizer\models;photo_organizer\models" ^

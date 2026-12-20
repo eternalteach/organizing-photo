@@ -357,6 +357,7 @@ def write_tags(path: str | os.PathLike, tags: list[str]) -> None:
         except OSError:
             pass
         os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        _check_unchanged(path, st)
         os.replace(tmp, path)
     except FileTagError:
         _silent_remove(tmp)
@@ -367,6 +368,16 @@ def write_tags(path: str | os.PathLike, tags: list[str]) -> None:
     except Exception as e:  # anything unexpected: keep the original
         _silent_remove(tmp)
         raise FileTagError(f"검증 실패: {e}") from e
+
+
+def _check_unchanged(path: str, before: os.stat_result) -> None:
+    """Refuse to replace a file that was moved, deleted or changed while we prepared the new version."""
+    try:
+        now = os.stat(path)
+    except OSError:
+        raise FileTagError("쓰는 동안 파일이 옮겨지거나 지워졌습니다") from None
+    if (now.st_size, now.st_mtime_ns, now.st_ino) != (before.st_size, before.st_mtime_ns, before.st_ino):
+        raise FileTagError("쓰는 동안 파일이 바뀌었습니다")
 
 
 def _verify(original: bytes, tmp_path: str, tags: list[str]) -> None:

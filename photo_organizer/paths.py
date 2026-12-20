@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 APP_NAME = "OrganizingPhoto"
@@ -38,18 +39,50 @@ def settings_path() -> Path:
     return data_dir() / "settings.json"
 
 
-def load_settings() -> dict:
+def load_settings() -> tuple[dict, bool]:
+    """Return (settings, broken). A missing file is a fresh start; a file that can't be read is
+    moved aside (settings.broken-<time>.json) and reported as broken, so the caller can choose the
+    safe defaults instead of silently falling back to ones that change photo files."""
+    path = settings_path()
+    if not path.exists():
+        return {}, False
     try:
-        return json.loads(settings_path().read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("settings is not an object")
+        return data, False
     except (OSError, ValueError):
-        return {}
+        try:
+            path.replace(path.with_name(f"settings.broken-{time.strftime('%Y%m%d-%H%M%S')}.json"))
+        except OSError:
+            pass
+        return {}, True
 
 
-def save_settings(settings: dict) -> None:
+def save_settings(settings: dict) -> bool:
+    """Write settings atomically (temporary file, then replace), so a crash never leaves half a file."""
+    path = settings_path()
+    tmp = path.with_name(path.name + ".tmp")
     try:
-        settings_path().write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
     except OSError:
-        pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def faces_dir() -> Path:
+    """Cache of face crops shown in the people window."""
+    d = _base("LOCALAPPDATA", ".cache") / "faces"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def tile_dir() -> Path:

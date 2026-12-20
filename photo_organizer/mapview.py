@@ -30,6 +30,8 @@ USER_AGENT = f"OrganizingPhoto/{__version__} (+https://github.com/eternalteach/o
 TILE_MAX_AGE = 30 * 24 * 3600
 ATTRIBUTION = "© OpenStreetMap contributors"
 COPYRIGHT_URL = "https://www.openstreetmap.org/copyright"
+CACHE_MAX_BYTES = 300 * 1024 * 1024  # trim the tile cache back to CACHE_KEEP_BYTES above this
+CACHE_KEEP_BYTES = 250 * 1024 * 1024
 CLUSTER_CELL = 56  # px: pins closer than about this are shown as one numbered circle
 
 
@@ -132,8 +134,9 @@ def cluster_points(points, z: int, cell: int = CLUSTER_CELL) -> list[Cluster]:
 class TileSource:
     """Downloads tiles in two background threads (the OpenStreetMap limit) and keeps them on disk."""
 
-    def __init__(self, cache: Path, on_ready: Callable[[tuple], None]):
+    def __init__(self, cache: Path, on_ready: Callable[[tuple], None], enabled: bool = True):
         self.cache = Path(cache)
+        self.enabled = enabled  # False: show only tiles already on disk, ask the server for nothing
         self.on_ready = on_ready  # called from a worker thread with the tile key
         self.q: "queue.LifoQueue[tuple]" = queue.LifoQueue()
         self.pending: set[tuple] = set()
@@ -157,6 +160,8 @@ class TileSource:
         return None
 
     def request(self, key: tuple) -> None:
+        if not self.enabled:
+            return
         with self.lock:
             if key in self.pending or time.time() - self.failed.get(key, 0) < 60:
                 return
@@ -168,6 +173,33 @@ class TileSource:
             return time.time() - self.path(key).stat().st_mtime > TILE_MAX_AGE
         except OSError:
             return True
+
+    def prune(self, max_bytes: int = CACHE_MAX_BYTES, keep_bytes: int = CACHE_KEEP_BYTES) -> int:
+        """Delete the least recently used tiles when the cache is bigger than max_bytes. Returns files removed."""
+        files = []
+        total = 0
+        for root, _dirs, names in os.walk(self.cache):
+            for n in names:
+                p = os.path.join(root, n)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                files.append((st.st_mtime, st.st_size, p))
+                total += st.st_size
+        if total <= max_bytes:
+            return 0
+        removed = 0
+        for _mtime, size, p in sorted(files):
+            if total <= keep_bytes:
+                break
+            try:
+                os.remove(p)
+                total -= size
+                removed += 1
+            except OSError:
+                pass
+        return removed
 
     def _worker(self):
         while True:
@@ -208,7 +240,7 @@ class MapView(ttk.Frame):
     photos when they were all taken at the same spot. Double-clicking a single pin calls on_open(id).
     """
 
-    def __init__(self, master, tile_cache: Path, offline_tiles: bool = False):
+    def __init__(self, master, tile_cache: Path, online: bool = True):
         super().__init__(master)
         self.on_pick: Callable[[list], None] = lambda ids: None
         self.on_open: Callable[[int], None] = lambda pid: None
@@ -223,7 +255,8 @@ class MapView(ttk.Frame):
         self._polling = False
         self._drag = None
         self._need_fit = True
-        self.tiles = None if offline_tiles else TileSource(tile_cache, self._ready.put)
+        self.tiles = TileSource(tile_cache, self._ready.put, enabled=online)
+        threading.Thread(target=self.tiles.prune, daemon=True).start()
 
         self.canvas = tk.Canvas(self, background="#e8e4dc", highlightthickness=0, cursor="fleur")
         self.canvas.pack(fill="both", expand=True)
@@ -257,6 +290,10 @@ class MapView(ttk.Frame):
             self.fit()
         else:
             self.redraw()
+
+    def set_online(self, enabled: bool) -> None:
+        self.tiles.enabled = enabled
+        self.redraw()
 
     def set_highlight(self, ids) -> None:
         self.highlight = set(ids)
@@ -323,7 +360,10 @@ class MapView(ttk.Frame):
         if not self.points and self.empty_text:
             c.create_text(w / 2, h / 2, text=self.empty_text, fill="#555", font=("Segoe UI", 11),
                           width=w - 80, justify="center")
-        if self.tiles is not None and self.tiles.offline:
+        if not self.tiles.enabled:
+            self.note.configure(text=" 지도 배경 받기가 꺼져 있어요. 설정에서 켤 수 있어요. ")
+            self.note.place(relx=0.5, y=46, anchor="n")
+        elif self.tiles.offline:
             self.note.configure(text=" 지도를 받아오지 못했어요. 인터넷 연결을 확인해 주세요. ")
             self.note.place(relx=0.5, y=46, anchor="n")
         else:
@@ -347,21 +387,18 @@ class MapView(ttk.Frame):
                     self.canvas.create_rectangle(sx, sy, sx + TILE, sy + TILE, fill="#e8e4dc",
                                                  outline="#ddd8cc", tags="tile")
                     wanted.append(key)
-        if self.tiles is not None:
+        if wanted and self.tiles.enabled:
             cx, cy = (tx0 + tx1) / 2, (ty0 + ty1) / 2
             # request the far tiles first: the queue is last-in-first-out, so the centre loads first
             for key in sorted(wanted, key=lambda k: -((k[1] - cx) ** 2 + (k[2] - cy) ** 2)):
                 self.tiles.request(key)
-            if wanted:
-                self._start_poll()
+            self._start_poll()
 
     def _tile_image(self, key: tuple) -> Optional[tk.PhotoImage]:
         img = self.images.get(key)
         if img is not None:
             self.images.move_to_end(key)
             return img
-        if self.tiles is None:
-            return None
         p = self.tiles.cached(key)
         if p is None:
             return None
@@ -397,11 +434,11 @@ class MapView(ttk.Frame):
                 got = True
         if got:
             self.redraw()
-        if self.tiles is not None and self.tiles.pending:
+        if self.tiles.pending:
             self.after(120, self._poll)
         else:
             self._polling = False
-            if got is False and self.tiles is not None and self.tiles.offline:
+            if got is False and self.tiles.offline:
                 self.redraw()
 
     def _draw_pins(self) -> None:
