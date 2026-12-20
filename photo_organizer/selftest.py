@@ -83,9 +83,18 @@ def run(out_file: str) -> int:
             lines.append("drag and drop ok" if enable_dnd(r) else "drag and drop NOT available")
             if getattr(sys, "frozen", False) and not enable_dnd(r):
                 raise RuntimeError("tkdnd missing from the build")
+            from . import ui_theme
+            theme = ui_theme.apply(r, "light")
+            lines.append(f"theme {theme}")
+            if getattr(sys, "frozen", False) and not theme.startswith("sun-valley"):
+                raise RuntimeError("sv-ttk theme missing from the build")
             r.update()
             r.destroy()
             lines.append("tk ok")
+            from . import places
+            if places.index().lookup(33.4996, 126.5312).name != "제주":
+                raise RuntimeError("offline place names missing or wrong")
+            lines.append("place names ok")
     except Exception:
         ok = False
         lines.append(traceback.format_exc())

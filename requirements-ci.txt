@@ -16,6 +16,8 @@ pillow-heif==1.9.0 \
     --hash=sha256:a5386db4c006163f8b8b1196de9ff0ee7665745cd2c4e195ae23b5b003513f5d
 tkinterdnd2==0.7.0 \
     --hash=sha256:f93d4f5ad439648ba1673f15db3e271cdd08f075c87f43553ffcdde4e634a717
+sv-ttk==2.6.1 \
+    --hash=sha256:8ca5944f95431a911986b00c54e7f44608f3f811382cd985fd14bb3e65f95d97
 # dev
 pytest==9.2.0 \
     --hash=sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588

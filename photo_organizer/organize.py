@@ -22,6 +22,14 @@ class Item:
     photo_id: int
     src: str
     dst: str
+    # A photo that goes to more than one folder (two people in it): the first item is the photo itself,
+    # later ones are copies. When moving, a copy is made from where the first item put the photo.
+    first: Optional["Item"] = field(default=None, compare=False, repr=False)
+    done: bool = field(default=False, compare=False)
+
+    @property
+    def is_extra_copy(self) -> bool:
+        return self.first is not None
 
 
 @dataclass
@@ -94,16 +102,72 @@ def plan_by_date(photos: Iterable, target: str, pattern: str = "year_month") -> 
     return items
 
 
-def plan_by_person(photos_by_person: dict[str, list], target: str) -> list[Item]:
-    """photos_by_person: {name: [photo,...]}. A photo with two people goes to both folders."""
-    namer = _Namer()
-    items = []
+# What to do with a photo in which several of the chosen people appear
+SHARED_EACH = "each"          # a copy in each person's folder (default)
+SHARED_TOGETHER = "together"  # once, in a separate folder
+TOGETHER_FOLDER = "여러 명"
+
+
+def folder_parts(folder: str) -> list[str]:
+    return [safe_folder_name(part) for part in folder.split("/") if part.strip()]
+
+
+def plan_by_person(photos_by_person: dict[str, list], target: str,
+                   person_folders: Optional[dict[str, str]] = None,
+                   shared: str = SHARED_EACH) -> list[Item]:
+    """photos_by_person: {name: [photo,...]} in the order the user listed the people.
+
+    person_folders: {name: '가족/친척'} puts that person's folder inside those folders.
+    shared: SHARED_EACH puts a photo with several of these people in each of their folders (the first is
+    the photo itself, the rest are copies); SHARED_TOGETHER puts it once in the '여러 명' folder.
+    """
+    person_folders = person_folders or {}
+    who: dict[int, list[str]] = {}
     for name, photos in photos_by_person.items():
-        folder = os.path.join(target, safe_folder_name(name))
         for p in photos:
+            who.setdefault(p.id, [])
+            if name not in who[p.id]:
+                who[p.id].append(name)
+    namer = _Namer()
+    items: list[Item] = []
+    first: dict[int, Item] = {}
+
+    def add(p, folder):
+        if os.path.normcase(os.path.dirname(os.path.abspath(p.path))) == os.path.normcase(os.path.abspath(folder)):
+            return  # already in place
+        it = Item(p.id, p.path, namer.pick(folder, p.filename), first.get(p.id))
+        first.setdefault(p.id, it)
+        items.append(it)
+
+    together_done: set[int] = set()
+    for name, photos in photos_by_person.items():
+        folder = os.path.join(target, *folder_parts(person_folders.get(name, "")), safe_folder_name(name))
+        for p in photos:
+            if shared == SHARED_TOGETHER and len(who[p.id]) > 1:
+                if p.id not in together_done:
+                    together_done.add(p.id)
+                    add(p, os.path.join(target, TOGETHER_FOLDER))
+                continue
+            add(p, folder)
+    return items
+
+
+def plan_by_trip(trips: Iterable, photos: dict[int, object], target: str) -> list[Item]:
+    """trips: trips.Trip objects; photos: {id: photo}. Each trip gets '2024-05-17~05-20 제주'."""
+    namer = _Namer()
+    items: list[Item] = []
+    first: dict[int, Item] = {}
+    for trip in trips:
+        folder = os.path.join(target, safe_folder_name(trip.folder_name))
+        for pid in trip.photo_ids:
+            p = photos.get(pid)
+            if p is None:
+                continue
             if os.path.normcase(os.path.dirname(os.path.abspath(p.path))) == os.path.normcase(os.path.abspath(folder)):
                 continue
-            items.append(Item(p.id, p.path, namer.pick(folder, p.filename)))
+            it = Item(p.id, p.path, namer.pick(folder, p.filename), first.get(p.id))
+            first.setdefault(p.id, it)
+            items.append(it)
     return items
 
 
@@ -119,7 +183,14 @@ def execute(items: list[Item], mode: str = "copy",
         if stop and stop():
             break
         try:
-            if not os.path.exists(it.src):
+            src = it.src
+            extra = it.first is not None  # a second folder for the same photo: always a copy
+            if extra and mode == "move" and not os.path.exists(src):
+                if not it.first.done:
+                    res.skipped.append((it, "첫 번째 폴더로 옮기지 못해서 건너뜀"))
+                    continue
+                src = it.first.dst  # the photo was moved there a moment ago
+            if not os.path.exists(src):
                 res.skipped.append((it, "원본이 없습니다"))
                 continue
             dst = it.dst
@@ -131,12 +202,14 @@ def execute(items: list[Item], mode: str = "copy",
                 dst = f"{stem}_{n}{ext}"
                 it.dst = dst
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if mode == "move" and _same_device(it.src, os.path.dirname(dst)):
-                os.rename(it.src, dst)  # atomic on the same drive, refuses to overwrite on Windows
+            if extra or mode == "copy":
+                _copy_checked(src, dst)
+            elif _same_device(src, os.path.dirname(dst)):
+                os.rename(src, dst)  # atomic on the same drive, refuses to overwrite on Windows
             else:
-                _copy_checked(it.src, dst, verify_content=(mode == "move"))
-                if mode == "move":
-                    os.remove(it.src)  # only after the copy was checked byte for byte
+                _copy_checked(src, dst, verify_content=True)
+                os.remove(src)  # only after the copy was checked byte for byte
+            it.done = True
             res.done.append(it)
         except Exception as e:
             res.failed.append((it, str(e)))

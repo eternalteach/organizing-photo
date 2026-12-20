@@ -81,6 +81,9 @@ def window(args) -> int:
     root = tk.Tk()
     root.title(TITLE)
     root.resizable(False, False)
+    from photo_organizer import ui_theme
+    from photo_organizer.ui_theme import P
+    ui_theme.apply(root, "system")
     try:
         state = ServerState(name=args.name or "")
         engine = make_engine(args)
@@ -93,7 +96,7 @@ def window(args) -> int:
 
     f = ttk.Frame(root, padding=16)
     f.pack(fill="both", expand=True)
-    bold = ("", 11, "bold")
+    bold = ("Malgun Gothic" if sys.platform == "win32" else "", 13, "bold")
     ttk.Label(f, text=state.config["name"], font=bold).grid(row=0, column=0, columnspan=2, sticky="w")
     rows = [
         ("주소", ", ".join(f"{a}:{srv.port}" for a in local_addresses()) or f"포트 {srv.port}"),
@@ -101,16 +104,16 @@ def window(args) -> int:
         ("인증서 지문", remote.short_fingerprint(state.fingerprint)),
     ]
     for i, (k, v) in enumerate(rows, 1):
-        ttk.Label(f, text=k, foreground="#666").grid(row=i, column=0, sticky="w", padx=(0, 12))
+        ttk.Label(f, text=k, foreground=P["muted"]).grid(row=i, column=0, sticky="w", padx=(0, 12))
         ttk.Label(f, text=v).grid(row=i, column=1, sticky="w")
     stats = tk.StringVar()
-    ttk.Label(f, textvariable=stats, foreground="#245").grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+    ttk.Label(f, textvariable=stats, foreground=P["accent_text"]).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
     pair_box = ttk.LabelFrame(f, text="프로그램 등록", padding=10)
     pair_box.grid(row=5, column=0, columnspan=2, sticky="we", pady=(12, 0))
     code_var, left_var = tk.StringVar(value="------"), tk.StringVar()
     ttk.Label(pair_box, textvariable=code_var, font=("Consolas", 24, "bold")).pack(anchor="w")
-    ttk.Label(pair_box, textvariable=left_var, foreground="#666", wraplength=380, justify="left").pack(anchor="w")
+    ttk.Label(pair_box, textvariable=left_var, foreground=P["muted"], wraplength=380, justify="left").pack(anchor="w")
 
     def start_pairing():
         code_var.set(state.start_pairing())
@@ -142,7 +145,7 @@ def window(args) -> int:
     if sys.platform == "win32" and getattr(sys, "frozen", False):
         ttk.Checkbutton(f, text="윈도우를 켤 때 서버도 실행", variable=auto,
                         command=lambda: set_autostart(auto.get())).grid(row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
-    ttk.Label(f, foreground="#666", wraplength=400, justify="left", text=(
+    ttk.Label(f, foreground=P["muted"], wraplength=400, justify="left", text=(
         "처음 실행할 때 윈도우 방화벽이 물으면 ‘개인 네트워크’만 허용해 주세요. "
         "집 Wi-Fi가 ‘공용’으로 되어 있으면 윈도우 설정 → 네트워크 및 인터넷 → 그 Wi-Fi의 속성에서 ‘개인’으로 바꿔 주세요. "
         "집 안 네트워크의 사진정리 프로그램만 이 서버를 쓸 수 있고, 사진은 저장하지 않아요. "

@@ -13,6 +13,8 @@ if not exist ".venv\Scripts\python.exe" (
 if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --name OrganizingPhoto ^
   --add-data "photo_organizer\models;photo_organizer\models" ^
+  --add-data "photo_organizer\data;photo_organizer\data" ^
+  --collect-data sv_ttk ^
   --collect-all pillow_heif ^
   run.pyw
 if errorlevel 1 goto fail

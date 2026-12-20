@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS face_rejects(
 # Version of the database layout, kept in SQLite's user_version. To change the layout later, add a step
 # here (old version -> SQL that brings it to the next one) and bump SCHEMA_VERSION. A database made by a
 # newer version of the program is not opened, so it is never changed by an older one.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MIGRATIONS: dict[int, str] = {
     0: "",  # databases from before versioning already have the version 1 layout
     # 1 -> 2: remember which face models made each embedding (this PC and the analysis server must match)
@@ -70,7 +70,25 @@ MIGRATIONS: dict[int, str] = {
     # don't know) or 'notface' (not a face); ignored_auto = 1 when it was hidden because it looks like one
     2: "ALTER TABLE faces ADD COLUMN ignored TEXT; "
        "ALTER TABLE faces ADD COLUMN ignored_auto INTEGER NOT NULL DEFAULT 0;",
+    # 3 -> 4: people can be grouped into folders ("가족", "회사/영업팀"), and trips can get a name of the
+    # user's own, kept under the trip's first day
+    3: "ALTER TABLE persons ADD COLUMN folder TEXT NOT NULL DEFAULT ''; "
+       "CREATE TABLE IF NOT EXISTS trip_names(day TEXT PRIMARY KEY, name TEXT NOT NULL);",
 }
+
+
+def clean_folder(folder: str) -> str:
+    """'가족 > 친척', '가족\\친척' and ' 가족/친척/ ' all become '가족/친척'."""
+    parts = []
+    for raw in (folder or "").replace("\\", "/").replace(">", "/").split("/"):
+        part = " ".join(raw.split())
+        if part:
+            parts.append(part[:60])
+    return "/".join(parts)
+
+
+def in_folder(folder: str, parent: str) -> bool:
+    return folder == parent or folder.startswith(parent + "/")
 
 STRANGER = "stranger"
 NOT_FACE = "notface"
@@ -295,7 +313,8 @@ class Library:
     def search(self, query: str | Query = "", sort: str = "taken_desc", root_id: Optional[int] = None,
                tag: Optional[str] = None, untagged: bool = False, person: Optional[str] = None,
                camera: Optional[str] = None, month: Optional[str] = None,
-               has_location: Optional[bool] = None) -> list[int]:
+               has_location: Optional[bool] = None, person_folder: Optional[str] = None,
+               ids: Optional[Iterable[int]] = None) -> list[int]:
         q = parse_query(query) if isinstance(query, str) else query
         where, args = ["p.missing=0"], []
 
@@ -340,9 +359,18 @@ class Library:
             args.append(month + "%")
         if has_location is not None:
             where.append("p.lat IS NOT NULL" if has_location else "p.lat IS NULL")
+        if person_folder is not None:
+            args.extend([person_folder, _like_escape(person_folder) + "/%"])
+            where.append("EXISTS(SELECT 1 FROM faces f JOIN persons ps ON ps.id=f.person_id"
+                         " WHERE f.photo_id=p.id AND f.status='confirmed'"
+                         " AND (ps.folder=? OR ps.folder LIKE ? ESCAPE '\\'))")
         order = SORTS.get(sort, SORTS["taken_desc"])
         sql = f"SELECT p.id FROM photos p WHERE {' AND '.join(where)} ORDER BY {order}"
-        return [r[0] for r in self.q(sql, args)]
+        found = [r[0] for r in self.q(sql, args)]
+        if ids is not None:
+            keep = set(ids)
+            found = [i for i in found if i in keep]
+        return found
 
     # ------------------------------------------------------------------ tags
     def _tag_id_tx(self, c, name: str) -> int:
@@ -458,6 +486,56 @@ class Library:
             "SELECT ps.id, ps.name, COUNT(DISTINCT f.photo_id) FROM persons ps"
             " LEFT JOIN faces f ON f.person_id=ps.id AND f.status='confirmed'"
             " GROUP BY ps.id ORDER BY ps.name COLLATE NOCASE")]
+
+    def person_rows(self) -> list[tuple[int, str, int, str]]:
+        """(id, name, photo count, folder), by folder and then name."""
+        return [(r[0], r[1], r[2], r[3]) for r in self.q(
+            "SELECT ps.id, ps.name, COUNT(DISTINCT f.photo_id), ps.folder FROM persons ps"
+            " LEFT JOIN faces f ON f.person_id=ps.id AND f.status='confirmed'"
+            " GROUP BY ps.id ORDER BY ps.folder COLLATE NOCASE, ps.name COLLATE NOCASE")]
+
+    def person_folders(self) -> list[str]:
+        """Every folder in use, parents included ('가족', '회사', '회사/영업팀')."""
+        out = set()
+        for (folder,) in self.q("SELECT DISTINCT folder FROM persons WHERE folder<>''"):
+            parts = folder.split("/")
+            for i in range(1, len(parts) + 1):
+                out.add("/".join(parts[:i]))
+        return sorted(out, key=str.casefold)
+
+    def set_person_folder(self, person_ids: Sequence[int], folder: str) -> None:
+        folder = clean_folder(folder)
+        with self.tx() as c:
+            c.executemany("UPDATE persons SET folder=? WHERE id=?", [(folder, pid) for pid in person_ids])
+
+    def rename_person_folder(self, old: str, new: str) -> None:
+        """Rename a folder and everything under it. An empty new name takes the people out of it."""
+        old, new = clean_folder(old), clean_folder(new)
+        if not old:
+            return
+        with self.tx() as c:
+            rows = c.execute("SELECT id, folder FROM persons").fetchall()
+            for pid, folder in rows:
+                if in_folder(folder, old):
+                    rest = folder[len(old):].lstrip("/")
+                    c.execute("UPDATE persons SET folder=? WHERE id=?", (clean_folder(new + "/" + rest), pid))
+
+    def trip_names(self) -> dict[str, str]:
+        return {r[0]: r[1] for r in self.q("SELECT day, name FROM trip_names")}
+
+    def set_trip_name(self, day: str, name: Optional[str]) -> None:
+        name = " ".join((name or "").split())[:80]
+        with self.tx() as c:
+            if name:
+                c.execute("INSERT OR REPLACE INTO trip_names(day, name) VALUES(?,?)", (day, name))
+            else:
+                c.execute("DELETE FROM trip_names WHERE day=?", (day,))
+
+    def located_photos(self) -> list[Photo]:
+        """Every photo with a date, for finding trips (photos without a location are needed too)."""
+        return [Photo(*r) for r in self.q(
+            f"SELECT {PHOTO_COLS} FROM photos p WHERE p.missing=0 AND p.taken_at IS NOT NULL"
+            " AND p.taken_at<>'' ORDER BY p.taken_at")]
 
     def person_id(self, name: str, create: bool = True) -> Optional[int]:
         name = clean_tag(name)
