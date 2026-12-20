@@ -304,8 +304,11 @@ def discover(timeout: float = 1.5, extra_targets: tuple[str, ...] = ()) -> list[
             except (ValueError, KeyError, TypeError):
                 continue
             addr = f"{ip}:{port}"
-            found[addr] = {"name": str(d.get("name", ""))[:60], "address": addr, "fingerprint": fp,
-                           "device": str(d.get("device", ""))[:120]}
+            prev = found.get(fp)
+            if prev and not prev["address"].startswith("127."):
+                continue  # the same server answered on several addresses: keep its network address
+            found[fp] = {"name": str(d.get("name", ""))[:60], "address": addr, "fingerprint": fp,
+                         "device": str(d.get("device", ""))[:120]}
     finally:
         s.close()
     return list(found.values())

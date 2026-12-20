@@ -464,3 +464,27 @@ def test_broadcast_targets_include_each_network(monkeypatch):
     monkeypatch.setattr(remote, "local_addresses", lambda: ["192.168.0.23", "10.0.5.7"])
     t = remote.broadcast_targets()
     assert t[0] == "255.255.255.255" and "192.168.0.255" in t and "10.0.5.255" in t and "127.0.0.1" in t
+
+
+def test_same_server_listed_once(monkeypatch):
+    """A server answers once per broadcast address it receives; list it once, by its network address."""
+    import json as _json
+    answers = [
+        (_json.dumps({"name": "Z13", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("127.0.0.1", 47121)),
+        (_json.dumps({"name": "Z13", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("192.168.0.104", 47121)),
+        (_json.dumps({"name": "Z13", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("127.0.0.1", 47121)),
+    ]
+
+    class Fake:
+        def settimeout(self, t): pass
+        def sendto(self, data, addr): pass
+        def close(self): pass
+        def fileno(self): return 3
+        def recvfrom(self, n):
+            if answers:
+                return answers.pop(0)
+            raise socket.timeout()
+
+    monkeypatch.setattr(remote, "open_udp", lambda *a, **k: Fake())
+    found = remote.discover(timeout=0.3)
+    assert [f["address"] for f in found] == ["192.168.0.104:47120"]
