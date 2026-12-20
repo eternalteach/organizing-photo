@@ -67,6 +67,15 @@ def run(out_file: str) -> int:
             except ImportError:
                 lines.append("heif not bundled")
 
+            from . import analyzers, remote
+
+            if remote.unprotect(remote.protect("토큰-selftest")) != "토큰-selftest":
+                raise RuntimeError("token protection round trip failed")
+            router = analyzers.Router(None)  # no server registered: analysis stays on this PC
+            if router.where != analyzers.LOCAL:
+                raise RuntimeError("router should run locally without a server")
+            lines.append("analysis switch ok, token protection ok")
+
             import tkinter as tk
             r = tk.Tk()
             r.withdraw()

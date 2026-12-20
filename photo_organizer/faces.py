@@ -23,6 +23,33 @@ DEFAULT_GROUP_THRESHOLD = 0.42
 DEFAULT_SUGGEST_THRESHOLD = 0.45
 
 
+# Name of the model pair whose embeddings are stored in faces.model. Embeddings from different
+# models can't be compared, so the analysis server must report the same name to be used.
+MODEL_ID = "yunet-2023mar+sface-2021dec"
+
+
+def finish_faces(found, bgr: np.ndarray, embed) -> list[tuple]:
+    """Shared by this PC's engine and the analysis server: filter YuNet rows (x, y, w, h, 10 landmarks,
+    score) and turn them into (x, y, w, h as 0..1 ratios, score, normalized float32 embedding bytes)."""
+    out = []
+    if found is None:
+        return out
+    H, W = bgr.shape[:2]
+    longest = max(W, H)
+    for f in found:
+        x, y, w, h = [float(v) for v in f[:4]]
+        score = float(f[14])
+        if score < MIN_SCORE or max(w, h) < MIN_FACE_RATIO * longest or min(w, h) < 16:
+            continue
+        feat = np.asarray(embed(f), dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(feat)) or 1.0
+        feat = feat / norm
+        bx, by = max(0.0, x) / W, max(0.0, y) / H
+        bw, bh = min(w, W - max(0.0, x)) / W, min(h, H - max(0.0, y)) / H
+        out.append((bx, by, bw, bh, score, feat.astype(np.float32).tobytes()))
+    return out
+
+
 def models_dir() -> Path:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     for cand in (base / "photo_organizer" / "models", Path(__file__).resolve().parent / "models"):
@@ -55,23 +82,7 @@ class FaceEngine:
         H, W = img.shape[:2]
         self.detector.setInputSize((W, H))
         _, found = self.detector.detect(img)
-        out = []
-        if found is None:
-            return out
-        longest = max(W, H)
-        for f in found:
-            x, y, w, h = [float(v) for v in f[:4]]
-            score = float(f[14])
-            if score < MIN_SCORE or max(w, h) < MIN_FACE_RATIO * longest or min(w, h) < 16:
-                continue
-            aligned = self.recognizer.alignCrop(img, f)
-            feat = self.recognizer.feature(aligned).astype(np.float32).reshape(-1)
-            norm = float(np.linalg.norm(feat)) or 1.0
-            feat = feat / norm
-            bx, by = max(0.0, x) / W, max(0.0, y) / H
-            bw, bh = min(w, W - max(0.0, x)) / W, min(h, H - max(0.0, y)) / H
-            out.append((bx, by, bw, bh, score, feat.astype(np.float32).tobytes()))
-        return out
+        return finish_faces(found, img, lambda f: self.recognizer.feature(self.recognizer.alignCrop(img, f)))
 
     def analyze_file(self, path: str) -> list[tuple]:
         im = open_oriented(path, ANALYZE_SIDE)

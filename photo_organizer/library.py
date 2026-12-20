@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence
 
+from .faces import MODEL_ID
 from .scanner import PhotoInfo
 from .search import Query, parse_query
 
@@ -60,9 +61,11 @@ CREATE TABLE IF NOT EXISTS face_rejects(
 # Version of the database layout, kept in SQLite's user_version. To change the layout later, add a step
 # here (old version -> SQL that brings it to the next one) and bump SCHEMA_VERSION. A database made by a
 # newer version of the program is not opened, so it is never changed by an older one.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MIGRATIONS: dict[int, str] = {
     0: "",  # databases from before versioning already have the version 1 layout
+    # 1 -> 2: remember which face models made each embedding (this PC and the analysis server must match)
+    1: f"ALTER TABLE faces ADD COLUMN model TEXT; UPDATE faces SET model='{MODEL_ID}';",
 }
 
 
@@ -487,13 +490,14 @@ class Library:
         return [(r[0], r[1]) for r in self.q(
             "SELECT id, path FROM photos WHERE missing=0 AND faces_done=0 ORDER BY taken_at DESC")]
 
-    def save_faces(self, photo_id: int, faces: list[tuple]) -> None:
+    def save_faces(self, photo_id: int, faces: list[tuple], model: str = MODEL_ID) -> None:
         """faces: (x, y, w, h, score, embedding_bytes)"""
         with self.tx() as c:
             c.execute("DELETE FROM faces WHERE photo_id=?", (photo_id,))
             c.executemany(
-                "INSERT INTO faces(photo_id, x, y, w, h, score, embedding, status) VALUES(?,?,?,?,?,?,?,'none')",
-                [(photo_id,) + tuple(f) for f in faces])
+                "INSERT INTO faces(photo_id, x, y, w, h, score, embedding, status, model)"
+                " VALUES(?,?,?,?,?,?,?,'none',?)",
+                [(photo_id,) + tuple(f) + (model,) for f in faces])
             c.execute("UPDATE photos SET faces_done=1 WHERE id=?", (photo_id,))
 
     def face_rows(self, where: str = "1", args: Sequence = ()) -> list[sqlite3.Row]:

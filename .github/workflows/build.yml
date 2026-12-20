@@ -34,8 +34,10 @@ jobs:
       contents: read
     outputs:
       zip: ${{ steps.zip.outputs.name }}
+      server_zip: ${{ steps.zip.outputs.server_name }}
       version: ${{ steps.zip.outputs.version }}
       sha256: ${{ steps.zip.outputs.sha256 }}
+      server_sha256: ${{ steps.zip.outputs.server_sha256 }}
     defaults:
       run:
         shell: pwsh
@@ -61,29 +63,47 @@ jobs:
           --collect-all pillow_heif
           run.pyw
 
+      - name: Build analysis server exe
+        run: >
+          python -m PyInstaller --noconfirm --windowed --name OrganizingPhotoFaceServer
+          --add-data "photo_organizer\models;photo_organizer\models"
+          --add-data "face_server\models;face_server\models"
+          --collect-binaries onnxruntime
+          run_server.pyw
+
       - name: Smoke test exe
         run: |
-          $out = Join-Path $env:RUNNER_TEMP "selftest.txt"
-          $p = Start-Process -FilePath "dist\OrganizingPhoto\OrganizingPhoto.exe" -ArgumentList "--selftest", "`"$out`"" -Wait -PassThru
-          if (Test-Path $out) { Get-Content $out -Encoding UTF8 } else { Write-Host "no selftest output" }
-          if ($p.ExitCode -ne 0) { throw "selftest failed with exit code $($p.ExitCode)" }
+          foreach ($exe in @("OrganizingPhoto", "OrganizingPhotoFaceServer")) {
+            $out = Join-Path $env:RUNNER_TEMP "selftest-$exe.txt"
+            $p = Start-Process -FilePath "dist\$exe\$exe.exe" -ArgumentList "--selftest", "`"$out`"" -Wait -PassThru
+            Write-Host "== $exe"
+            if (Test-Path $out) { Get-Content $out -Encoding UTF8 } else { Write-Host "no selftest output" }
+            if ($p.ExitCode -ne 0) { throw "$exe selftest failed with exit code $($p.ExitCode)" }
+          }
 
       - name: Zip
         id: zip
         run: |
           $ver = python -c "import photo_organizer; print(photo_organizer.__version__)"
           $name = "OrganizingPhoto-$ver-build${{ github.run_number }}-windows.zip"
-          Compress-Archive -Path "dist\OrganizingPhoto" -DestinationPath $name
-          $sha = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          $sname = "OrganizingPhotoFaceServer-$ver-build${{ github.run_number }}-windows.zip"
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path "dist\OrganizingPhoto" -DestinationPath "out\$name"
+          Compress-Archive -Path "dist\OrganizingPhotoFaceServer" -DestinationPath "out\$sname"
+          $sha = (Get-FileHash "out\$name" -Algorithm SHA256).Hash.ToLower()
+          $ssha = (Get-FileHash "out\$sname" -Algorithm SHA256).Hash.ToLower()
           Write-Host "SHA256 $sha  $name"
+          Write-Host "SHA256 $ssha  $sname"
           "name=$name" >> $env:GITHUB_OUTPUT
+          "server_name=$sname" >> $env:GITHUB_OUTPUT
           "version=$ver" >> $env:GITHUB_OUTPUT
           "sha256=$sha" >> $env:GITHUB_OUTPUT
+          "server_sha256=$ssha" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: OrganizingPhoto-windows-build${{ github.run_number }}
-          path: ${{ steps.zip.outputs.name }}
+          path: out/*.zip
           retention-days: ${{ env.KEEP_DAYS }}
           compression-level: 0
 
@@ -101,21 +121,31 @@ jobs:
         run: |
           set -euo pipefail
           name='${{ needs.build.outputs.zip }}'
-          want='${{ needs.build.outputs.sha256 }}'
+          sname='${{ needs.build.outputs.server_zip }}'
           gh run download '${{ github.run_id }}' --repo "$REPO" --name "OrganizingPhoto-windows-build${{ github.run_number }}" --dir dl
-          got=$(sha256sum "dl/$name" | cut -d' ' -f1)
-          [ "$got" = "$want" ] || { echo "checksum mismatch: $got != $want"; exit 1; }
-          echo "$got  $name" > "dl/$name.sha256"
+          check() {
+            got=$(sha256sum "dl/$1" | cut -d' ' -f1)
+            [ "$got" = "$2" ] || { echo "checksum mismatch for $1: $got != $2"; exit 1; }
+            echo "$got  $1" > "dl/$1.sha256"
+          }
+          check "$name" '${{ needs.build.outputs.sha256 }}'
+          check "$sname" '${{ needs.build.outputs.server_sha256 }}'
+          got='${{ needs.build.outputs.sha256 }}'
+          sgot='${{ needs.build.outputs.server_sha256 }}'
           cat > notes.md <<NOTES
           사진정리 ${{ needs.build.outputs.version }} 빌드 ${{ github.run_number }} (커밋 ${{ github.sha }})
 
-          압축을 풀고 OrganizingPhoto 폴더 안의 OrganizingPhoto.exe 를 실행하세요.
+          - 사진정리 프로그램: \`$name\` 압축을 풀고 OrganizingPhoto 폴더 안의 OrganizingPhoto.exe 를 실행하세요.
+          - 분석 서버(그래픽카드 있는 다른 PC용, 선택): \`$sname\` 압축을 풀고 OrganizingPhotoFaceServer.exe 를 실행하세요.
+
           "알 수 없는 게시자" 경고가 나오면 추가 정보 → 실행을 누르세요.
 
-          SHA256: \`$got\`
+          SHA256
+          - \`$got\`  $name
+          - \`$sgot\`  $sname
           (PowerShell에서 \`Get-FileHash 파일이름\` 으로 같은지 확인할 수 있어요.)
           NOTES
-          gh release create "build-${{ github.run_number }}" "dl/$name" "dl/$name.sha256" --repo "$REPO" \
+          gh release create "build-${{ github.run_number }}" "dl/$name" "dl/$name.sha256" "dl/$sname" "dl/$sname.sha256" --repo "$REPO" \
             --target '${{ github.sha }}' --title "사진정리 빌드 ${{ github.run_number }}" --notes-file notes.md --latest
 
   cleanup:

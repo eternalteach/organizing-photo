@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import queue
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ from typing import Callable, Optional
 
 from PIL import Image, ImageTk
 
-from . import __version__, faces, filetags, mapview, organize, paths, scanner, tagsync, thumbs
+from . import __version__, analyzers, faces, filetags, mapview, organize, paths, remote, scanner, tagsync, thumbs
 from .library import NewerDatabaseError, Library, clean_tag
 
 APP_TITLE = "사진정리"
@@ -1183,15 +1184,23 @@ class App:
         self.busy["faces"] = True
         self.stop_flags["faces"] = False
 
-        def work():
-            engine = faces.FaceEngine()
+        router = analyzers.Router(self.analysis_server())
+        self._router = router
 
-            def prog(i, n):
-                self.worker.ui(lambda: self.task_var.set(f"인물 분석 중 {i:,}/{n:,}"))
+        def where_text(where):
+            if where == analyzers.SERVER:
+                return f"분석 서버({router.device or '연결됨'})에서"
+            if router.server is not None:
+                return "이 PC에서(분석 서버에 연결할 수 없음)"
+            return "이 PC에서"
+
+        def work():
+            def prog(i, n, where):
+                self.worker.ui(lambda: self.task_var.set(f"{where_text(where)} 인물 분석 중 {i:,}/{n:,}"))
                 if on_progress:
                     self.worker.ui(lambda: on_progress(i, n))
 
-            n = faces.analyze_library(self.lib, engine, prog, stop=lambda: self.stop_flags.get("faces"))
+            n = analyzers.analyze_library(self.lib, router, prog, stop=lambda: self.stop_flags.get("faces"))
             faces.refresh_suggestions(self.lib, float(self.settings["suggest_threshold"]))
             return n
 
@@ -1199,8 +1208,13 @@ class App:
             self.busy["faces"] = False
             done_n, total = self.lib.face_progress()
             stopped = self.stop_flags.get("faces")
-            self.task_var.set(("인물 분석 멈춤" if stopped else "인물 분석 끝") + f": {done_n:,}/{total:,}장 분석됨")
+            text = ("인물 분석 멈춤" if stopped else "인물 분석 끝") + f": {done_n:,}/{total:,}장 분석됨"
+            if router.server is not None:
+                text += f" (분석 서버 {router.counts[analyzers.SERVER]:,}장, 이 PC {router.counts[analyzers.LOCAL]:,}장)"
+            self.task_var.set(text)
             self.refresh_sidebar()
+            if router.disabled_reason:
+                messagebox.showwarning(APP_TITLE, router.disabled_reason + "\n\n남은 사진은 이 PC에서 분석했어요.")
             if on_done:
                 on_done()
 
@@ -1211,6 +1225,19 @@ class App:
                 on_done()
 
         self.worker.run(work, done, err)
+
+    def analysis_server(self) -> Optional[remote.RemoteServer]:
+        """The registered analysis server when the setting says to use one, else None (this PC)."""
+        if self.settings.get("analysis_mode") != analyzers.SERVER:
+            return None
+        srv = self.settings.get("analysis_server") or {}
+        if not srv.get("address") or not srv.get("fingerprint"):
+            return None
+        try:
+            token = remote.unprotect(srv.get("token", ""))
+        except Exception:
+            token = ""
+        return remote.RemoteServer(srv["address"], srv["fingerprint"], token) if token else None
 
     def stop_faces(self):
         self.stop_flags["faces"] = True
@@ -1460,6 +1487,17 @@ class SettingsDialog(tk.Toplevel):
                        "OpenStreetMap 서버에 전달돼요. 끄면 이미 받아 둔 그림과 핀만 보여요.").pack(anchor="w", padx=(22, 0))
 
         ttk.Label(f, text="인물 분석", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
+        self.analysis_mode = tk.StringVar(value=app.settings.get("analysis_mode", analyzers.LOCAL))
+        ttk.Radiobutton(f, value=analyzers.LOCAL, variable=self.analysis_mode,
+                        text="이 PC에서 분석").pack(anchor="w", pady=(4, 0))
+        srv_row = ttk.Frame(f)
+        srv_row.pack(anchor="w", fill="x")
+        ttk.Radiobutton(srv_row, value=analyzers.SERVER, variable=self.analysis_mode,
+                        text="분석 서버에 맡기기 (꺼져 있으면 이 PC에서)").pack(side="left")
+        ttk.Button(srv_row, text="분석 서버…", command=lambda: ServerDialog(app, self)).pack(side="left", padx=8)
+        self.server_label = ttk.Label(f, foreground="#666", wraplength=420, justify="left")
+        self.server_label.pack(anchor="w", padx=(22, 0))
+        self.show_server()
         row = ttk.Frame(f)
         row.pack(anchor="w", pady=2)
         ttk.Label(row, text="후보 묶기 기준 (높을수록 엄격)").pack(side="left")
@@ -1477,9 +1515,18 @@ class SettingsDialog(tk.Toplevel):
         ttk.Button(btns, text="취소", command=self.destroy).pack(side="left", padx=(6, 0))
         self.grab_set()
 
+    def show_server(self):
+        srv = self.app.settings.get("analysis_server") or {}
+        if srv.get("address"):
+            self.server_label.configure(text=f"등록된 서버: {srv.get('name') or '이름 없음'} ({srv['address']}, "
+                                             f"인증서 {remote.short_fingerprint(srv.get('fingerprint', ''))})")
+        else:
+            self.server_label.configure(text="등록된 서버가 없어요. ‘분석 서버…’에서 등록해 주세요.")
+
     def save(self):
         app = self.app
         old = app.settings.get("tag_storage", tagsync.DB_AND_FILE)
+        app.settings["analysis_mode"] = self.analysis_mode.get()
         new = self.storage.get()
         try:
             app.settings["group_threshold"] = round(float(self.group_t.get()), 2)
@@ -1497,6 +1544,159 @@ class SettingsDialog(tk.Toplevel):
             ids = tagsync.jpeg_ids(app.lib)
             if ids and messagebox.askyesno(APP_TITLE, f"지금까지 단 태그를 사진 파일에도 쓸까요?\n\nJPEG 사진 {len(ids):,}장에 써요. 화질은 바뀌지 않아요."):
                 app._tag_write_q.put(ids)
+
+
+# =============================================================================== analysis server
+class ServerDialog(tk.Toplevel):
+    """Find, register, test and forget the analysis server."""
+
+    def __init__(self, app: App, settings_dialog: Optional["SettingsDialog"] = None):
+        super().__init__(settings_dialog or app.root)
+        self.app = app
+        self.sd = settings_dialog
+        self.title("분석 서버")
+        self.transient(settings_dialog or app.root)
+        self.resizable(False, False)
+        f = ttk.Frame(self, padding=16)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, wraplength=460, justify="left", text=(
+            "그래픽카드가 있는 집 안의 다른 PC에서 ‘사진정리 분석 서버’를 실행하면 인물 분석을 그 PC에 맡길 수 있어요. "
+            "서버가 꺼져 있거나 연결이 끊기면 이 PC에서 이어서 분석해요. "
+            "서버로는 크기를 줄이고 위치·촬영 정보를 뺀 사진만 보내고, 서버는 아무것도 저장하지 않아요.")).pack(anchor="w")
+        self.current = ttk.Label(f, justify="left", wraplength=460)
+        self.current.pack(anchor="w", pady=(10, 6))
+        self.found = tk.Listbox(f, height=4, width=64)
+        self.found.pack(fill="x")
+        self._found: list[dict] = []
+        btns = ttk.Frame(f)
+        btns.pack(anchor="w", pady=(8, 0))
+        self.find_btn = ttk.Button(btns, text="서버 찾기", command=self.find)
+        self.find_btn.pack(side="left")
+        ttk.Button(btns, text="고른 서버 등록", command=self.register_selected).pack(side="left", padx=4)
+        ttk.Button(btns, text="주소 직접 입력", command=self.register_address).pack(side="left")
+        btns2 = ttk.Frame(f)
+        btns2.pack(anchor="w", pady=(6, 0))
+        ttk.Button(btns2, text="연결 시험", command=self.test).pack(side="left")
+        ttk.Button(btns2, text="등록 해제", command=self.forget).pack(side="left", padx=4)
+        ttk.Button(btns2, text="닫기", command=self.destroy).pack(side="left")
+        self.status = ttk.Label(f, foreground="#245", wraplength=460, justify="left")
+        self.status.pack(anchor="w", pady=(8, 0))
+        self.refresh()
+        self.grab_set()
+
+    def refresh(self):
+        srv = self.app.settings.get("analysis_server") or {}
+        if srv.get("address"):
+            self.current.configure(text=f"등록된 서버: {srv.get('name') or '이름 없음'}\n주소 {srv['address']} · "
+                                        f"인증서 지문 {remote.short_fingerprint(srv['fingerprint'])}")
+        else:
+            self.current.configure(text="등록된 서버가 없어요.")
+        if self.sd is not None and self.sd.winfo_exists():
+            self.sd.show_server()
+
+    def find(self):
+        self.find_btn.configure(state="disabled")
+        self.status.configure(text="집 안 네트워크에서 찾는 중…")
+
+        def done(found):
+            if not self.winfo_exists():
+                return
+            self.find_btn.configure(state="normal")
+            self._found = found
+            self.found.delete(0, "end")
+            for d in found:
+                self.found.insert("end", f"{d['name']}  ·  {d['address']}  ·  {d['device']}  ·  "
+                                         f"지문 {remote.short_fingerprint(d['fingerprint'])}")
+            self.status.configure(text=f"서버 {len(found)}대를 찾았어요." if found else
+                                  "서버를 찾지 못했어요. 서버 PC에서 프로그램이 켜져 있는지 확인하거나, 서버 창의 주소를 직접 입력해 주세요.")
+
+        self.app.worker.run(lambda: remote.discover(1.5), done,
+                            lambda e: (self.find_btn.configure(state="normal"), self.status.configure(text=f"찾지 못했어요: {e}")))
+
+    def register_selected(self):
+        sel = self.found.curselection()
+        if not sel:
+            self.status.configure(text="먼저 ‘서버 찾기’로 찾은 서버를 골라 주세요.")
+            return
+        d = self._found[sel[0]]
+        self._pair_with(d["address"], d["name"], d["fingerprint"])
+
+    def register_address(self):
+        addr = simpledialog.askstring("분석 서버", "서버 창에 나온 주소를 입력해 주세요 (예: 192.168.0.20:47120)", parent=self)
+        if not addr:
+            return
+        try:
+            remote.split_address(addr)
+        except ValueError:
+            self.status.configure(text="주소 형식이 맞지 않아요.")
+            return
+        self.status.configure(text="연결하는 중…")
+
+        def got_fp(fp):
+            self._pair_with(addr.strip(), "", fp)
+
+        self.app.worker.run(lambda: remote.RemoteServer(addr, "").server_fingerprint(), got_fp,
+                            lambda e: self.status.configure(text=f"연결할 수 없어요: {e}"))
+
+    def _pair_with(self, address: str, name: str, fp: str):
+        code = simpledialog.askstring(
+            "분석 서버 등록",
+            f"서버 창에서 ‘등록 받기’를 누르고, 나온 6자리 번호를 입력해 주세요.\n\n"
+            f"서버 창의 인증서 지문이 {remote.short_fingerprint(fp)} 와 같은지도 확인해 주세요.\n"
+            f"다르면 등록하지 마세요.", parent=self)
+        if not code:
+            return
+        client = remote.RemoteServer(address, "")
+        pc_name = (os.environ.get("COMPUTERNAME") or socket.gethostname() or "사진정리")[:40]
+        self.status.configure(text="등록하는 중…")
+
+        def work():
+            client.pair(code.strip(), pc_name, expected_fp=fp)
+            info = client.info()
+            return info
+
+        def done(info):
+            self.app.settings["analysis_server"] = {
+                "name": str(info.get("name") or name)[:60], "address": address,
+                "fingerprint": client.fingerprint, "token": remote.protect(client.token)}
+            self.app.settings["analysis_mode"] = analyzers.SERVER
+            paths.save_settings(self.app.settings)
+            if self.sd is not None and self.sd.winfo_exists():
+                self.sd.analysis_mode.set(analyzers.SERVER)
+            self.refresh()
+            self.status.configure(text=f"등록했어요. 이제 인물 분석을 이 서버({info.get('device', '')})에 맡겨요.")
+
+        def err(e):
+            msg = str(e)
+            if "403" in msg:
+                msg = "등록 번호가 맞지 않거나 시간이 지났어요. 서버 창에서 ‘등록 받기’를 다시 눌러 새 번호로 해 주세요."
+            self.status.configure(text=f"등록하지 못했어요: {msg}")
+
+        self.app.worker.run(work, done, err)
+
+    def test(self):
+        srv = self.app.analysis_server() if self.app.settings.get("analysis_server") else None
+        if srv is None:
+            stored = self.app.settings.get("analysis_server") or {}
+            if not stored.get("address"):
+                self.status.configure(text="등록된 서버가 없어요.")
+                return
+            srv = remote.RemoteServer(stored["address"], stored["fingerprint"], remote.unprotect(stored.get("token", "")))
+        self.status.configure(text="확인하는 중…")
+        self.app.worker.run(srv.info, lambda info: self.status.configure(
+            text=f"연결돼요: {info.get('name', '')} · {info.get('device', '')} · 동시에 {info.get('max_inflight', '?')}장"),
+            lambda e: self.status.configure(text=f"연결할 수 없어요: {e}\n인물 분석은 이 PC에서 진행돼요."))
+
+    def forget(self):
+        if not self.app.settings.get("analysis_server"):
+            return
+        if messagebox.askyesno(APP_TITLE, "등록된 분석 서버를 지울까요?\n서버 창의 ‘등록된 프로그램’ 목록에서도 지울 수 있어요.", parent=self):
+            self.app.settings.pop("analysis_server", None)
+            self.app.settings["analysis_mode"] = analyzers.LOCAL
+            paths.save_settings(self.app.settings)
+            if self.sd is not None and self.sd.winfo_exists():
+                self.sd.analysis_mode.set(analyzers.LOCAL)
+            self.refresh()
 
 
 # =============================================================================== people window

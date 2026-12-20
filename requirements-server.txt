@@ -1,0 +1,4 @@
+# Analysis server (face_server) on Windows: GPU through DirectML
+-r requirements.txt
+onnxruntime-directml==1.24.4
+cryptography==51.0.1
