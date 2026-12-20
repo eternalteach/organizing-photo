@@ -387,9 +387,7 @@ class FaceServer:
 
     def _start_discovery(self) -> None:
         try:
-            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            u.bind(("", remote.DISCOVERY_PORT))
+            u = remote.open_udp(remote.DISCOVERY_PORT, reuse=True)
             u.settimeout(0.5)
         except OSError:
             return  # another server on this PC, or the port is taken: address can still be typed in
@@ -397,22 +395,7 @@ class FaceServer:
         reply = json.dumps({"name": self.state.config["name"], "port": self.port,
                             "fingerprint": self.state.fingerprint,
                             "device": getattr(self.engine, "device", "CPU")}).encode()
-
-        def loop():
-            while self._udp is not None:
-                try:
-                    data, addr = u.recvfrom(64)
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                if data == remote.DISCOVERY_MAGIC and remote.is_private_address(addr[0]):
-                    try:
-                        u.sendto(reply, addr)
-                    except OSError:
-                        pass
-
-        t = threading.Thread(target=loop, daemon=True)
+        t = threading.Thread(target=discovery_loop, args=(u, reply, lambda: self._udp is not None), daemon=True)
         t.start()
         self._threads.append(t)
 
@@ -425,3 +408,21 @@ class FaceServer:
 
 
 local_addresses = remote.local_addresses
+
+
+def discovery_loop(u: socket.socket, reply: bytes, alive) -> None:
+    """Answer discovery broadcasts until the socket is closed. A bad packet or an ICMP report from a
+    client that already went away must not end it (that used to stop discovery for good)."""
+    while alive():
+        try:
+            got = remote.udp_receive(u)
+        except OSError:
+            break  # socket closed: server stopping
+        if got is None:
+            continue
+        data, addr = got
+        if data == remote.DISCOVERY_MAGIC and remote.is_private_address(addr[0]):
+            try:
+                u.sendto(reply, addr)
+            except OSError:
+                pass

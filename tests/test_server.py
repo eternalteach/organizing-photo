@@ -378,3 +378,89 @@ def test_end_to_end_server_result_matches_this_pc(tmp_path):
         assert cos > 0.95  # the server gets a re-compressed JPEG, so not bit-identical
     finally:
         srv.stop()
+
+
+# ------------------------------------------------------------- discovery on Windows (bug: 02 PC couldn't find Z13)
+class FlakyUDP:
+    """A real UDP socket whose receive first fails the way Windows does after an ICMP 'port unreachable'
+    (WSAECONNRESET), then with an oversized packet (WSAEMSGSIZE), before working normally."""
+
+    def __init__(self, real):
+        self.real = real
+        self.errors = [ConnectionResetError(10054, "connection reset"), OSError(10040, "message too long")]
+
+    def recvfrom(self, n):
+        if self.errors:
+            raise self.errors.pop(0)
+        return self.real.recvfrom(n)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def test_discovery_survives_icmp_reset_on_client(tmp_path, monkeypatch):
+    state = ServerState(tmp_path / "srv")
+    srv = FaceServer(state, FakeEngine(), host="127.0.0.1", port=0, discovery=True)
+    srv.start()
+    try:
+        if srv._udp is None:
+            pytest.skip("discovery port in use")
+        real_open = remote.open_udp
+        monkeypatch.setattr(remote, "open_udp", lambda *a, **k: FlakyUDP(real_open(*a, **k)))
+        found = remote.discover(timeout=1.0)
+        assert [f["fingerprint"] for f in found] == [state.fingerprint]
+    finally:
+        srv.stop()
+
+
+def test_discovery_responder_survives_bad_packets(tmp_path, monkeypatch):
+    real_open = remote.open_udp
+    monkeypatch.setattr(remote, "open_udp", lambda *a, **k: FlakyUDP(real_open(*a, **k)))
+    state = ServerState(tmp_path / "srv")
+    srv = FaceServer(state, FakeEngine(), host="127.0.0.1", port=0, discovery=True)
+    srv.start()
+    try:
+        if srv._udp is None:
+            pytest.skip("discovery port in use")
+        monkeypatch.setattr(remote, "open_udp", real_open)
+        junk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        junk.sendto(b"x" * 4000, ("127.0.0.1", remote.DISCOVERY_PORT))  # someone else's big broadcast
+        junk.close()
+        time.sleep(0.3)
+        found = remote.discover(timeout=1.0)
+        assert [f["fingerprint"] for f in found] == [state.fingerprint]
+    finally:
+        srv.stop()
+
+
+def test_udp_receive_after_sending_to_closed_port():
+    """On Windows this used to raise WSAECONNRESET and end discovery; now it just keeps listening."""
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    closed = probe.getsockname()[1]
+    probe.close()
+    s = remote.open_udp(broadcast=True)
+    s.settimeout(0.3)
+    try:
+        s.sendto(remote.DISCOVERY_MAGIC, ("127.0.0.1", closed))
+        time.sleep(0.2)
+        assert remote.udp_receive(s) is None
+        other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        other.sendto(b"hello", ("127.0.0.1", s.getsockname()[1]))
+        other.close()
+        got = None
+        for _ in range(5):
+            got = remote.udp_receive(s)
+            if got:
+                break
+        assert got and got[0] == b"hello"
+    finally:
+        s.close()
+    with pytest.raises(OSError):
+        remote.udp_receive(s)  # closed socket still ends the loop
+
+
+def test_broadcast_targets_include_each_network(monkeypatch):
+    monkeypatch.setattr(remote, "local_addresses", lambda: ["192.168.0.23", "10.0.5.7"])
+    t = remote.broadcast_targets()
+    assert t[0] == "255.255.255.255" and "192.168.0.255" in t and "10.0.5.255" in t and "127.0.0.1" in t

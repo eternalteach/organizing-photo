@@ -205,30 +205,96 @@ class RemoteServer:
         self.token = token
 
 
+def open_udp(port: int = 0, broadcast: bool = False, reuse: bool = False) -> socket.socket:
+    """A UDP socket that keeps working on Windows after an ICMP "port unreachable".
+
+    Windows reports such an ICMP message (for example from sending to a PC where no server listens) as
+    WSAECONNRESET on the *next* receive of the same socket, which used to end discovery before the real
+    server's answer was read. SIO_UDP_CONNRESET turns that report off.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        if sys.platform == "win32":
+            _disable_udp_connreset(s)
+        if broadcast:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if reuse:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", port))
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def _disable_udp_connreset(s: socket.socket) -> bool:  # pragma: no cover - Windows only
+    """WSAIoctl(SIO_UDP_CONNRESET, FALSE). Python's socket.ioctl doesn't accept this code, so ctypes.
+    If it fails, udp_receive still skips the error; this only avoids losing a receive call to it."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ws2 = ctypes.WinDLL("ws2_32")
+        fn = ws2.WSAIoctl
+        fn.argtypes = [ctypes.c_size_t, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        flag, ret = wintypes.BOOL(False), wintypes.DWORD(0)
+        return fn(s.fileno(), 0x9800000C, ctypes.byref(flag), ctypes.sizeof(flag), None, 0,
+                  ctypes.byref(ret), None, None) == 0
+    except Exception:
+        return False
+
+
+def udp_receive(s: socket.socket, size: int = 2048) -> Optional[tuple[bytes, tuple]]:
+    """One datagram, or None for "nothing this time" (timeout, an ICMP report, an oversized packet).
+    Raises OSError only when the socket itself is closed."""
+    try:
+        return s.recvfrom(size)
+    except socket.timeout:
+        return None
+    except OSError:
+        if s.fileno() == -1:
+            raise
+        return None  # e.g. WSAECONNRESET (10054) or WSAEMSGSIZE (10040) on Windows: keep listening
+
+
+def broadcast_targets() -> list[str]:
+    # the general broadcast, each network's own broadcast (Windows with several network adapters sends
+    # the general one on only one of them), and this PC itself (a server on the same PC)
+    nets = [a.rsplit(".", 1)[0] + ".255" for a in local_addresses()]
+    return list(dict.fromkeys(["255.255.255.255", *nets, "127.0.0.1"]))
+
+
 def discover(timeout: float = 1.5, extra_targets: tuple[str, ...] = ()) -> list[dict]:
     """Ask the home network who runs a face server. Returns [{name, address, fingerprint, device}]."""
     found: dict[str, dict] = {}
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s = open_udp(broadcast=True)
     try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         s.settimeout(0.2)
-        s.bind(("", 0))
-        # the general broadcast, each network's own broadcast (Windows with several network adapters
-        # sends the general one on only one of them), and this PC itself
-        nets = [a.rsplit(".", 1)[0] + ".255" for a in local_addresses()]
-        for target in ["255.255.255.255", *nets, "127.0.0.1", *extra_targets]:
+        targets = broadcast_targets() + list(extra_targets)
+        for target in targets:
             try:
                 s.sendto(DISCOVERY_MAGIC, (target, DISCOVERY_PORT))
             except OSError:
                 pass
         end = time.monotonic() + timeout
+        resent = False
         while time.monotonic() < end:
+            if not resent and time.monotonic() > end - timeout / 2:
+                resent = True  # one more round halfway, in case a packet was lost (Wi-Fi power saving)
+                for target in targets:
+                    try:
+                        s.sendto(DISCOVERY_MAGIC, (target, DISCOVERY_PORT))
+                    except OSError:
+                        pass
             try:
-                data, (ip, _port) = s.recvfrom(2048)
-            except socket.timeout:
-                continue
+                got = udp_receive(s)
             except OSError:
                 break
+            if got is None:
+                continue
+            data, (ip, _port) = got
             if not is_private_address(ip):
                 continue
             try:

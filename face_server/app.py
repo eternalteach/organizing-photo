@@ -144,6 +144,7 @@ def window(args) -> int:
                         command=lambda: set_autostart(auto.get())).grid(row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
     ttk.Label(f, foreground="#666", wraplength=400, justify="left", text=(
         "처음 실행할 때 윈도우 방화벽이 물으면 ‘개인 네트워크’만 허용해 주세요. "
+        "집 Wi-Fi가 ‘공용’으로 되어 있으면 윈도우 설정 → 네트워크 및 인터넷 → 그 Wi-Fi의 속성에서 ‘개인’으로 바꿔 주세요. "
         "집 안 네트워크의 사진정리 프로그램만 이 서버를 쓸 수 있고, 사진은 저장하지 않아요. "
         "창을 닫으면 서버도 꺼지고, 사진정리 프로그램은 이 PC 대신 자기 PC에서 분석해요.")).grid(
         row=8, column=0, columnspan=2, sticky="w", pady=(10, 0))
