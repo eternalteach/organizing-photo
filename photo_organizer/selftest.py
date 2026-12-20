@@ -79,6 +79,10 @@ def run(out_file: str) -> int:
             import tkinter as tk
             r = tk.Tk()
             r.withdraw()
+            from .app import enable_dnd
+            lines.append("drag and drop ok" if enable_dnd(r) else "drag and drop NOT available")
+            if getattr(sys, "frozen", False) and not enable_dnd(r):
+                raise RuntimeError("tkdnd missing from the build")
             r.update()
             r.destroy()
             lines.append("tk ok")

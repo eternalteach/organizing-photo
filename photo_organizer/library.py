@@ -61,12 +61,19 @@ CREATE TABLE IF NOT EXISTS face_rejects(
 # Version of the database layout, kept in SQLite's user_version. To change the layout later, add a step
 # here (old version -> SQL that brings it to the next one) and bump SCHEMA_VERSION. A database made by a
 # newer version of the program is not opened, so it is never changed by an older one.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MIGRATIONS: dict[int, str] = {
     0: "",  # databases from before versioning already have the version 1 layout
     # 1 -> 2: remember which face models made each embedding (this PC and the analysis server must match)
     1: f"ALTER TABLE faces ADD COLUMN model TEXT; UPDATE faces SET model='{MODEL_ID}';",
+    # 2 -> 3: faces the user chose not to follow: status 'ignored', ignored = 'stranger' (someone they
+    # don't know) or 'notface' (not a face); ignored_auto = 1 when it was hidden because it looks like one
+    2: "ALTER TABLE faces ADD COLUMN ignored TEXT; "
+       "ALTER TABLE faces ADD COLUMN ignored_auto INTEGER NOT NULL DEFAULT 0;",
 }
+
+STRANGER = "stranger"
+NOT_FACE = "notface"
 
 
 class NewerDatabaseError(Exception):
@@ -503,12 +510,40 @@ class Library:
     def face_rows(self, where: str = "1", args: Sequence = ()) -> list[sqlite3.Row]:
         return self.q(
             "SELECT f.id, f.photo_id, f.x, f.y, f.w, f.h, f.score, f.embedding, f.person_id, f.status,"
-            " p.path FROM faces f JOIN photos p ON p.id=f.photo_id WHERE p.missing=0 AND " + where, args)
+            " f.ignored, f.ignored_auto, p.path FROM faces f JOIN photos p ON p.id=f.photo_id WHERE p.missing=0 AND " + where, args)
 
     def set_face_person(self, face_ids: Sequence[int], person_id: Optional[int], status: str) -> None:
         with self.tx() as c:
             c.executemany("UPDATE faces SET person_id=?, status=? WHERE id=?",
                           [(person_id, status if person_id else "none", fid) for fid in face_ids])
+
+    def ignore_faces(self, face_ids: Sequence[int], kind: str, auto: bool = False) -> None:
+        """Stop following these faces: not shown as candidates, not suggested, not used for grouping."""
+        if kind not in (STRANGER, NOT_FACE):
+            raise ValueError(kind)
+        with self.tx() as c:
+            c.executemany("UPDATE faces SET status='ignored', person_id=NULL, ignored=?, ignored_auto=? WHERE id=?",
+                          [(kind, int(auto), fid) for fid in face_ids])
+
+    def unignore_faces(self, face_ids: Sequence[int]) -> None:
+        with self.tx() as c:
+            c.executemany("UPDATE faces SET status='none', ignored=NULL, ignored_auto=0 WHERE id=? AND status='ignored'",
+                          [(fid,) for fid in face_ids])
+
+    def ignored_rows(self, kind: Optional[str] = None, auto: Optional[bool] = None) -> list[sqlite3.Row]:
+        where, args = "f.status='ignored'", []
+        if kind:
+            where += " AND f.ignored=?"
+            args.append(kind)
+        if auto is not None:
+            where += " AND f.ignored_auto=?"
+            args.append(int(auto))
+        return self.face_rows(where, args)
+
+    def ignored_counts(self) -> dict[str, int]:
+        return {r[0]: r[1] for r in self.q(
+            "SELECT f.ignored, COUNT(*) FROM faces f JOIN photos p ON p.id=f.photo_id"
+            " WHERE p.missing=0 AND f.status='ignored' GROUP BY f.ignored")}
 
     def reject_face(self, face_id: int, person_id: int) -> None:
         with self.tx() as c:

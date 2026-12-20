@@ -169,16 +169,43 @@ def suggest(unknown_rows, known_rows, rejects: set, threshold: float = DEFAULT_S
     return out
 
 
+def match_ignored(unknown_rows, ignored_rows, threshold: float = DEFAULT_SUGGEST_THRESHOLD
+                  ) -> list[tuple[int, str, float]]:
+    """Unnamed faces that look like a face the user hid by hand (someone they don't know, or not a face).
+    Returns [(face_id, kind, similarity)] for those at least `threshold` alike."""
+    if not unknown_rows or not ignored_rows:
+        return []
+    G = np.stack([emb(r["embedding"]) for r in ignored_rows])
+    kinds = [r["ignored"] for r in ignored_rows]
+    U = np.stack([emb(r["embedding"]) for r in unknown_rows])
+    out = []
+    for start in range(0, len(unknown_rows), 2000):
+        S = U[start:start + 2000] @ G.T
+        best = S.argmax(axis=1)
+        for i, r in enumerate(unknown_rows[start:start + 2000]):
+            s = float(S[i, best[i]])
+            if s >= threshold:
+                out.append((r["id"], kinds[best[i]], s))
+    return out
+
+
 def refresh_suggestions(lib, threshold: float = DEFAULT_SUGGEST_THRESHOLD) -> int:
-    """Recompute 'suggested' faces from the confirmed ones. Returns how many were suggested."""
+    """Recompute 'suggested' faces from the confirmed ones, then hide faces that look like ones the user
+    hid by hand (so the same stranger doesn't come back as a new candidate). Returns how many were suggested."""
     with lib.tx() as c:
         c.execute("UPDATE faces SET person_id=NULL, status='none' WHERE status='suggested'")
+        c.execute("UPDATE faces SET status='none', ignored=NULL, ignored_auto=0 WHERE status='ignored' AND ignored_auto=1")
     known = lib.face_rows("f.status='confirmed' AND f.person_id IS NOT NULL")
     unknown = lib.face_rows("f.status='none'")
     pairs = suggest(unknown, known, lib.rejects(), threshold)
     with lib.tx() as c:
         c.executemany("UPDATE faces SET person_id=?, status='suggested' WHERE id=?",
                       [(p, f) for f, p, _ in pairs])
+    suggested = {f for f, _, _ in pairs}
+    rest = [r for r in unknown if r["id"] not in suggested]  # a known person always wins over "ignore"
+    hidden = match_ignored(rest, lib.ignored_rows(auto=False), threshold)
+    for kind in {k for _, k, _ in hidden}:
+        lib.ignore_faces([f for f, k, _ in hidden if k == kind], kind, auto=True)
     return len(pairs)
 
 

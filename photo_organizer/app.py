@@ -12,9 +12,10 @@ import time
 import tkinter as tk
 from collections import OrderedDict
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 
+import numpy as np
 from PIL import Image, ImageTk
 
 from . import __version__, analyzers, faces, filetags, mapview, organize, paths, remote, scanner, tagsync, thumbs
@@ -82,6 +83,147 @@ MAP_TILES_QUESTION = (
 
 def root_paths(lib) -> list[str]:
     return [path for _id, path in lib.roots()]
+
+
+# ------------------------------------------------------------------ drag and drop (optional package)
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except Exception:  # pragma: no cover - the program still works without dropping folders
+    DND_FILES, TkinterDnD = None, None
+
+
+def enable_dnd(root) -> bool:
+    if TkinterDnD is None:
+        return False
+    try:
+        TkinterDnD.require(root)
+        return True
+    except Exception:
+        return False
+
+
+def dropped_paths(widget, data: str) -> list[str]:
+    """Paths from a drop event (Tcl list: paths with spaces come in braces)."""
+    return [os.path.normpath(p) for p in widget.tk.splitlist(data) if p]
+
+
+def accept_folder_drops(widget, callback, dnd_ok: bool) -> None:
+    """Let folders be dropped from Explorer on this widget and everything inside it."""
+    if not dnd_ok:
+        return
+
+    def handler(e, w=widget):
+        callback(dropped_paths(w, e.data))
+        return e.action
+
+    stack = [widget]
+    while stack:
+        w = stack.pop()
+        stack.extend(w.winfo_children())
+        if isinstance(w, (tk.Menu, tk.Toplevel)) and w is not widget:
+            continue
+        try:
+            w.drop_target_register(DND_FILES)
+            w.dnd_bind("<<Drop>>", handler)
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------------ window positions
+def _screen_area(root) -> tuple[int, int, int, int]:
+    """(left, top, width, height) of all monitors together."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            m = ctypes.windll.user32.GetSystemMetrics
+            return m(76), m(77), m(78), m(79)  # SM_X/YVIRTUALSCREEN, SM_CX/CYVIRTUALSCREEN
+        except Exception:
+            pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def parse_geometry(g: str) -> Optional[tuple[Optional[int], Optional[int], int, int]]:
+    """'WxH+X+Y' or '+X+Y' (Tk writes a negative X as '+-8') -> (w, h, x, y); None when unreadable."""
+    import re
+    m = re.fullmatch(r"(?:(\d+)x(\d+))?\+(-?\d+)\+(-?\d+)", g or "")
+    if not m:
+        return None
+    w, h = (int(m.group(1)), int(m.group(2))) if m.group(1) else (None, None)
+    return w, h, int(m.group(3)), int(m.group(4))
+
+
+def remember_place(win, app, key: str, parent=None, size: bool = False) -> None:
+    """Open `win` where it was when last closed (and at that size, with size=True); the first time,
+    centred over its parent window. Off-screen positions (a monitor that was unplugged) are ignored."""
+    parent = parent or app.root
+    win.update_idletasks()
+    saved = parse_geometry(app.settings.get("windows", {}).get(key, ""))
+    left, top, sw, sh = _screen_area(win)
+    w = saved[0] if (size and saved and saved[0]) else (win.winfo_width() if size else win.winfo_reqwidth())
+    h = saved[1] if (size and saved and saved[1]) else (win.winfo_height() if size else win.winfo_reqheight())
+    if size and (w < 50 or h < 50):
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    if saved and left - 40 <= saved[2] <= left + sw - 120 and top <= saved[3] <= top + sh - 80:
+        x, y = saved[2], saved[3]
+    else:
+        try:
+            px, py, pw, ph = parent.winfo_rootx(), parent.winfo_rooty(), parent.winfo_width(), parent.winfo_height()
+        except tk.TclError:
+            px, py, pw, ph = left, top, sw, sh
+        x = px + max(0, (pw - w) // 2)
+        y = py + max(0, (ph - h) // 3)
+        x = min(max(x, left), left + max(0, sw - w))
+        y = min(max(y, top), top + max(0, sh - h))
+    win.geometry(f"{w}x{h}+{x}+{y}" if size else f"+{x}+{y}")
+    original_destroy = win.destroy
+
+    def destroy_and_remember():
+        try:
+            if win.winfo_exists() and win.state() == "normal":
+                g = win.geometry()  # WxH+X+Y
+                if not size:
+                    g = g[g.index("+"):] if "+" in g else g
+                app.settings.setdefault("windows", {})[key] = g
+        except tk.TclError:
+            pass
+        original_destroy()
+
+    win.destroy = destroy_and_remember
+
+
+def ask_string(app, parent, key: str, title: str, prompt: str, initial: str = "",
+               values: Optional[list[str]] = None) -> Optional[str]:
+    """A small question window that opens where it was last closed (tkinter's simpledialog opened in the
+    top-left corner). With values, the entry is a combo box of those choices."""
+    dlg = tk.Toplevel(parent)
+    dlg.withdraw()
+    dlg.title(title)
+    dlg.transient(parent)
+    dlg.resizable(False, False)
+    ttk.Label(dlg, text=prompt, padding=(12, 12, 12, 4), wraplength=420, justify="left").pack(anchor="w")
+    var = tk.StringVar(value=initial)
+    entry = ttk.Combobox(dlg, textvariable=var, values=values, width=34) if values is not None \
+        else ttk.Entry(dlg, textvariable=var, width=36)
+    entry.pack(padx=12, fill="x")
+    result = {"v": None}
+
+    def ok(e=None):
+        result["v"] = var.get()
+        dlg.destroy()
+
+    b = ttk.Frame(dlg, padding=12)
+    b.pack(anchor="e")
+    ttk.Button(b, text="확인", command=ok).pack(side="left")
+    ttk.Button(b, text="취소", command=dlg.destroy).pack(side="left", padx=(6, 0))
+    entry.bind("<Return>", ok)
+    dlg.bind("<Escape>", lambda e: dlg.destroy())
+    remember_place(dlg, app, key, parent)
+    dlg.deiconify()
+    entry.focus_set()
+    entry.select_range(0, "end")
+    dlg.grab_set()
+    parent.wait_window(dlg)
+    return result["v"]
 
 
 def open_in_explorer(path: str) -> None:
@@ -546,6 +688,7 @@ class Viewer(tk.Toplevel):
         self.app, self.ids, self.i = app, ids, start
         self.title("크게 보기")
         self.geometry("1100x800")
+        remember_place(self, app, "viewer", size=True)
         self.configure(background="black")
         self.label = tk.Label(self, background="black")
         self.label.pack(fill="both", expand=True)
@@ -627,6 +770,8 @@ class App:
         self._menu()
         self._layout()
         root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.dnd_ok = enable_dnd(root)
+        accept_folder_drops(root, self.folders_dropped, self.dnd_ok)
         root.bind_all("<Control-f>", lambda e: (self.search_entry.focus_set(), self.search_entry.select_range(0, "end")))
         root.bind("<KeyPress-t>", self._tag_shortcut)
         self.refresh_sidebar()
@@ -1039,7 +1184,7 @@ class App:
             self.worker.ui(done)
 
     def rename_tag(self, name):
-        new = simpledialog.askstring(APP_TITLE, f"'{name}' 태그의 새 이름", initialvalue=name, parent=self.root)
+        new = ask_string(self, self.root, "rename_tag", APP_TITLE, f"'{name}' 태그의 새 이름", initial=name)
         if new and clean_tag(new) and clean_tag(new) != name:
             ids = self.lib.photos_with_tag(name)
             self.lib.rename_tag(name, new)
@@ -1063,6 +1208,28 @@ class App:
         self.lib.add_root(d)
         self.refresh_sidebar()
         self.rescan()
+
+    def folders_dropped(self, dropped: list[str]):
+        """Folders dragged from Explorer onto the main window become photo folders."""
+        folders = [p for p in dropped if os.path.isdir(p)]
+        if not folders:
+            messagebox.showinfo(APP_TITLE, "사진이 든 폴더를 끌어다 놓아 주세요. 파일은 폴더 단위로 등록돼요.")
+            return
+        roots = root_paths(self.lib)
+        added, skipped = [], []
+        for d in folders:
+            if any(organize._inside(d, r) for r in roots):
+                skipped.append(d)
+                continue
+            self.lib.add_root(d)
+            roots.append(d)
+            added.append(d)
+        if skipped:
+            messagebox.showinfo(APP_TITLE, "이미 등록된 폴더(또는 그 안의 폴더)라서 건너뛰었어요:\n" + "\n".join(skipped[:5]))
+        if added:
+            self.refresh_sidebar()
+            self.task_var.set(f"폴더 {len(added)}개를 추가했어요. 사진을 찾는 중…")
+            self.rescan()
 
     def remove_root(self, rid):
         path = dict(self.lib.roots()).get(rid, "")
@@ -1347,12 +1514,24 @@ class OrganizeDialog(tk.Toplevel):
         self.run_btn.pack(side="left", padx=6)
         ttk.Button(btns, text="닫기", command=self.destroy).pack(side="left")
         self.plan: list[organize.Item] = []
+        if app.dnd_ok:
+            ttk.Label(f, text="탐색기에서 폴더를 이 창에 끌어다 놓으면 정리할 폴더로 정해져요.",
+                      foreground="#666").grid(row=15, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        accept_folder_drops(self, self._dropped, app.dnd_ok)
+        remember_place(self, app, "organize")
         self.grab_set()
 
     def _browse(self):
         d = filedialog.askdirectory(title="정리할 폴더 고르기", parent=self)
         if d:
             self.target.set(d)
+
+    def _dropped(self, dropped: list[str]):
+        folders = [p for p in dropped if os.path.isdir(p)]
+        if folders:
+            self.target.set(folders[0])
+        else:
+            messagebox.showinfo(APP_TITLE, "정리할 곳은 폴더를 끌어다 놓아 주세요.", parent=self)
 
     def _mode_changed(self):
         self.add_root_cb.configure(state="normal" if self.mode.get() == "copy" else "disabled")
@@ -1513,6 +1692,7 @@ class SettingsDialog(tk.Toplevel):
         btns.pack(anchor="e", pady=(16, 0))
         ttk.Button(btns, text="저장", command=self.save).pack(side="left")
         ttk.Button(btns, text="취소", command=self.destroy).pack(side="left", padx=(6, 0))
+        remember_place(self, app, "settings")
         self.grab_set()
 
     def show_server(self):
@@ -1582,6 +1762,7 @@ class ServerDialog(tk.Toplevel):
         self.status = ttk.Label(f, foreground="#245", wraplength=460, justify="left")
         self.status.pack(anchor="w", pady=(8, 0))
         self.refresh()
+        remember_place(self, app, "server", settings_dialog or app.root)
         self.grab_set()
 
     def refresh(self):
@@ -1622,7 +1803,7 @@ class ServerDialog(tk.Toplevel):
         self._pair_with(d["address"], d["name"], d["fingerprint"])
 
     def register_address(self):
-        addr = simpledialog.askstring("분석 서버", "서버 창에 나온 주소를 입력해 주세요 (예: 192.168.0.20:47120)", parent=self)
+        addr = ask_string(self.app, self, "server_address", "분석 서버", "서버 창에 나온 주소를 입력해 주세요 (예: 192.168.0.20:47120)")
         if not addr:
             return
         try:
@@ -1639,11 +1820,11 @@ class ServerDialog(tk.Toplevel):
                             lambda e: self.status.configure(text=f"연결할 수 없어요: {e}"))
 
     def _pair_with(self, address: str, name: str, fp: str):
-        code = simpledialog.askstring(
-            "분석 서버 등록",
+        code = ask_string(
+            self.app, self, "server_code", "분석 서버 등록",
             f"서버 창에서 ‘등록 받기’를 누르고, 나온 6자리 번호를 입력해 주세요.\n\n"
             f"서버 창의 인증서 지문이 {remote.short_fingerprint(fp)} 와 같은지도 확인해 주세요.\n"
-            f"다르면 등록하지 마세요.", parent=self)
+            f"다르면 등록하지 마세요.")
         if not code:
             return
         client = remote.RemoteServer(address, "")
@@ -1699,6 +1880,124 @@ class ServerDialog(tk.Toplevel):
             self.refresh()
 
 
+STRANGER_KINDS = ("stranger", "notface")  # library.STRANGER, library.NOT_FACE
+
+
+class FacePreview(tk.Toplevel):
+    """A face shown large, next to the whole photo with the face boxed, to check who it really is.
+
+    ← → move through the faces of the same group or person, Space marks or unmarks the face (when the
+    list it came from supports marking), Enter or Esc closes. Extra buttons act on the face shown.
+    """
+
+    def __init__(self, people: "PeopleWindow", rows: list, index: int, marked: Optional[set] = None,
+                 on_mark: Optional[Callable[[int], None]] = None, mark_text: str = "",
+                 actions: Optional[list[tuple[str, Callable]]] = None):
+        super().__init__(people)
+        self.people, self.app = people, people.app
+        self.rows, self.i = rows, index
+        self.marked, self.on_mark, self.mark_text = marked, on_mark, mark_text
+        self.title("얼굴 크게 보기")
+        self.configure(background="#222")
+        body = tk.Frame(self, background="#222")
+        body.pack(fill="both", expand=True)
+        self.face = tk.Label(body, background="#222")
+        self.face.pack(side="left", padx=12, pady=12, anchor="n")
+        self.photo = tk.Label(body, background="#222")
+        self.photo.pack(side="left", fill="both", expand=True, padx=(0, 12), pady=12)
+        bar = ttk.Frame(self, padding=8)
+        bar.pack(fill="x")
+        self.info = ttk.Label(bar, text="")
+        self.info.pack(side="left")
+        ttk.Button(bar, text="닫기", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="원본 크게 보기", command=self.open_photo).pack(side="right", padx=4)
+        for label, fn in (actions or []):
+            ttk.Button(bar, text=label, command=lambda fn=fn: self._act(fn)).pack(side="right", padx=4)
+        if on_mark:
+            self.mark_btn = ttk.Button(bar, text="", command=self.toggle_mark)
+            self.mark_btn.pack(side="right", padx=4)
+        ttk.Button(bar, text="◀", width=3, command=lambda: self.go(-1)).pack(side="left", padx=(12, 2))
+        ttk.Button(bar, text="▶", width=3, command=lambda: self.go(1)).pack(side="left")
+        self.bind("<Left>", lambda e: self.go(-1))
+        self.bind("<Right>", lambda e: self.go(1))
+        self.bind("<space>", lambda e: self.toggle_mark())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.destroy())
+        self._imgs = []
+        self.geometry("1180x720")
+        remember_place(self, self.app, "face_preview", people, size=True)
+        self.show()
+        self.focus_set()
+
+    @property
+    def row(self):
+        return self.rows[self.i]
+
+    def go(self, d):
+        self.i = (self.i + d) % len(self.rows)
+        self.show()
+
+    def toggle_mark(self):
+        if self.on_mark:
+            self.on_mark(self.row["id"])
+            self._update_mark()
+
+    def _update_mark(self):
+        if self.on_mark:
+            on = self.row["id"] in self.marked
+            self.mark_btn.configure(text=("✔ " if on else "") + self.mark_text + " (Space)")
+            self.face.configure(highlightthickness=4 if on else 0, highlightbackground="#d33")
+
+    def _act(self, fn):
+        fn(self.row)
+        self.destroy()
+
+    def open_photo(self):
+        Viewer(self.app, [self.row["photo_id"]], 0)
+
+    def show(self):
+        r = self.row
+        box = (r["x"], r["y"], r["w"], r["h"])
+        path = r["path"]
+        self.info.configure(text=f"{self.i + 1} / {len(self.rows)}  ·  {os.path.basename(path)}")
+        self._update_mark()
+        want = (r["id"], self.i)
+
+        def load():
+            from PIL import ImageDraw
+            crop = thumbs.face_crop(path, box, 300)
+            im = thumbs.load_preview(path, 1400)
+            if im is not None:
+                im = im.convert("RGB")
+                W, H = im.size
+                d = ImageDraw.Draw(im)
+                x, y, w, h = box
+                lw = max(3, int(max(W, H) / 300))
+                d.rectangle([x * W, y * H, (x + w) * W, (y + h) * H], outline=(255, 70, 70), width=lw)
+            return crop, im
+
+        def done(res):
+            if not self.winfo_exists() or (self.row["id"], self.i) != want:
+                return
+            crop, im = res
+            self._imgs = []
+            if crop is not None:
+                ci = ImageTk.PhotoImage(crop)
+                self._imgs.append(ci)
+                self.face.configure(image=ci, text="")
+            if im is not None:
+                maxw = max(200, self.photo.winfo_width() or 800)
+                maxh = max(200, self.photo.winfo_height() or 600)
+                im.thumbnail((maxw, maxh))
+                pi = ImageTk.PhotoImage(im)
+                self._imgs.append(pi)
+                self.photo.configure(image=pi, text="")
+            else:
+                self.photo.configure(image="", text="사진을 열 수 없어요", foreground="white")
+
+        self.app.worker.run(load, done)
+
+
 # =============================================================================== people window
 class PeopleWindow(tk.Toplevel):
     FACE = 72
@@ -1708,6 +2007,7 @@ class PeopleWindow(tk.Toplevel):
         self.app = app
         self.title("인물 (2단계)")
         self.geometry("980x720")
+        remember_place(self, app, "people", size=True)
         self._imgs: dict[int, ImageTk.PhotoImage] = {}
         self._crop_q: "queue.LifoQueue[tuple]" = queue.LifoQueue()
         self._crop_waiters: dict[int, list] = {}
@@ -1744,6 +2044,10 @@ class PeopleWindow(tk.Toplevel):
         ttk.Button(left, text="이 인물 사진 보기", command=self.show_person_photos).pack(fill="x")
         self.pdetail = ScrollFrame(pf)
         self.pdetail.pack(side="left", fill="both", expand=True, pady=8)
+        self.hidden = ScrollFrame(self.nb)
+        self.nb.add(self.hidden, text="숨긴 얼굴")
+        self.nb.bind("<<NotebookTabChanged>>",
+                     lambda e: self.load_hidden() if self.nb.select() == str(self.hidden) else None)
 
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.update_progress()
@@ -1834,6 +2138,8 @@ class PeopleWindow(tk.Toplevel):
 
     # ----------------------------------------------------------------- candidates
     def load_groups(self, show_all=False):
+        top = self.cand.canvas.yview()[0]  # keep the place in the list after naming or hiding a group
+        self.after_idle(lambda: self.cand.canvas.yview_moveto(top))
         self.cand.clear()
         lib = self.app.lib
         rows = lib.face_rows("f.status='none'")
@@ -1846,73 +2152,126 @@ class PeopleWindow(tk.Toplevel):
             return
         groups = faces.group_faces(rows, float(self.app.settings["group_threshold"]))
         by_id = {r["id"]: r for r in rows}
+        names = [n for _, n, _ in lib.persons()]
+        known = lib.face_rows("f.status='confirmed' AND f.person_id IS NOT NULL")
+        person_names = {pid: n for pid, n, _ in lib.persons()}
+        guess_at = float(self.app.settings["suggest_threshold"]) - 0.08
+
+        def guess(g):
+            """Name of the person this group most looks like, to prefill (the user still saves)."""
+            if not known:
+                return ""
+            c = np.mean([faces.emb(by_id[f]["embedding"]) for f in g], axis=0)
+            c = (c / (np.linalg.norm(c) or 1.0)).astype(np.float32)
+            hit = faces.suggest([{"id": 0, "embedding": c.tobytes()}], known, set(), guess_at)
+            return person_names.get(hit[0][1], "") if hit else ""
+
         multi = [g for g in groups if len(g) >= 2]
         singles = [g for g in groups if len(g) == 1]
-        ttk.Label(inner, text=f"닮은 얼굴끼리 묶었어요. 묶음에 이름을 붙이면 그 사람으로 저장돼요. "
-                              f"다른 사람 얼굴은 눌러서 빨간 테두리로 표시한 뒤 이름을 붙이면 빠져요.",
-                  wraplength=860, padding=(4, 4)).pack(anchor="w")
+        ttk.Label(inner, text="닮은 얼굴끼리 묶었어요. 이름을 쓰고 Enter(또는 ‘저장’)를 누르면 그 사람으로 저장돼요.\n"
+                              "• 묶음에 섞인 다른 얼굴은 한 번 눌러 빨간 테두리로 표시하면 빼고 저장·숨기기를 해요.\n"
+                              "• 얼굴을 두 번 누르면 크게 보며 확인할 수 있어요(← → 다음 얼굴, Space 빼기 표시). 오른쪽 버튼 메뉴도 있어요.\n"
+                              "• 모르는 사람이거나 얼굴이 아닌 것은 ‘모르는 사람’ / ‘얼굴 아님’으로 숨기면 후보·추천에 다시 나오지 않고, "
+                              "닮은 얼굴도 앞으로 자동으로 숨겨요. ‘숨긴 얼굴’ 탭에서 되돌릴 수 있어요.",
+                  wraplength=900, padding=(4, 4), justify="left").pack(anchor="w")
         show = groups if show_all else multi[:40]
         for gi, g in enumerate(show):
-            self._group_row(inner, gi + 1, [by_id[f] for f in g])
+            self._group_row(inner, gi + 1, [by_id[f] for f in g], names, guess(g))
         rest = len(groups) - len(show)
         if rest > 0 and not show_all:
             ttk.Button(inner, text=f"나머지 {rest:,}묶음 더 보기 (한 장뿐인 얼굴 {len(singles):,}개 포함)",
                        command=lambda: self.load_groups(True)).pack(anchor="w", pady=8, padx=4)
 
-    def _group_row(self, parent, n, rows):
+    def _group_row(self, parent, n, rows, names=(), guess: str = ""):
         box = ttk.LabelFrame(parent, text=f"후보 {n} · 얼굴 {len(rows):,}개", padding=6)
         box.pack(fill="x", padx=4, pady=4)
         strip = ttk.Frame(box)
         strip.pack(fill="x")
         excluded: set[int] = set()
-        shown = rows[:14]
-        for r in shown:
+        labels: dict[int, tk.Label] = {}
+        count = tk.StringVar()
+
+        def mark(fid):
+            if fid in excluded:
+                excluded.discard(fid)
+            else:
+                excluded.add(fid)
+            lbl = labels.get(fid)
+            if lbl is not None and lbl.winfo_exists():
+                on = fid in excluded
+                lbl.configure(background="#d33" if on else "#ddd", relief="solid" if on else "flat")
+            count.set(f"빨간 테두리 {len(excluded)}개는 빼고 적용" if excluded else "")
+
+        def hide_one(r, kind):
+            self.app.lib.ignore_faces([r["id"]], kind)
+            self.after_change()
+
+        def preview(i):
+            FacePreview(self, rows, i, excluded, mark, "이 묶음에서 빼기",
+                        actions=[("이 얼굴만 얼굴 아님", lambda r: hide_one(r, STRANGER_KINDS[1])),
+                                 ("이 얼굴만 모르는 사람", lambda r: hide_one(r, STRANGER_KINDS[0]))])
+
+        shown = rows[:28]
+        for i, r in enumerate(shown):
             lbl = self.face_label(strip, r, cursor="hand2")
-            lbl.pack(side="left", padx=2)
-
-            def toggle(e, fid=r["id"], lbl=lbl):
-                if fid in excluded:
-                    excluded.discard(fid)
-                    lbl.configure(background="#ddd", relief="flat")
-                else:
-                    excluded.add(fid)
-                    lbl.configure(background="#d33", relief="solid")
-
-            lbl.bind("<Button-1>", toggle)
+            lbl.grid(row=i // 14, column=i % 14, padx=2, pady=2)
+            labels[r["id"]] = lbl
+            lbl.bind("<Button-1>", lambda e, fid=r["id"]: mark(fid))
+            lbl.bind("<Double-Button-1>", lambda e, i=i, fid=r["id"]: (mark(fid), preview(i)))
+            menu_items = [("크게 보기", lambda i=i: preview(i)),
+                          ("이 얼굴만 모르는 사람으로 숨기기", lambda r=r: hide_one(r, STRANGER_KINDS[0])),
+                          ("이 얼굴만 얼굴 아님으로 숨기기", lambda r=r: hide_one(r, STRANGER_KINDS[1]))]
+            lbl.bind("<Button-3>", lambda e, m=menu_items: self._popup(e, m))
         if len(rows) > len(shown):
-            ttk.Label(strip, text=f"+{len(rows) - len(shown):,}").pack(side="left", padx=6)
-        btns = ttk.Frame(box)
-        btns.pack(fill="x", pady=(4, 0))
-        ttk.Button(btns, text="이름 붙이기…",
-                   command=lambda: self.name_group([r["id"] for r in rows if r["id"] not in excluded])
-                   ).pack(side="left")
-        ttk.Button(btns, text="사진 보기",
-                   command=lambda: self.show_photos({r["photo_id"] for r in rows}, "인물 후보")).pack(side="left", padx=4)
+            ttk.Button(strip, text=f"+{len(rows) - len(shown):,}개 크게 보며 넘기기",
+                       command=lambda: preview(len(shown))).grid(row=2, column=0, columnspan=6, sticky="w", pady=2)
+
+        line = ttk.Frame(box)
+        line.pack(fill="x", pady=(6, 0))
+        ttk.Label(line, text="이름").pack(side="left")
+        var = tk.StringVar(value=guess)
+        cb = ttk.Combobox(line, textvariable=var, values=list(names), width=22)
+        cb.pack(side="left", padx=4)
+
+        def save(e=None):
+            name = clean_tag(var.get())
+            if not name:
+                cb.focus_set()
+                return
+            ids = [r["id"] for r in rows if r["id"] not in excluded]
+            if ids:
+                lib = self.app.lib
+                lib.set_face_person(ids, lib.person_id(name), "confirmed")
+                self.after_change()
+
+        cb.bind("<Return>", save)
+        ttk.Button(line, text="저장", command=save).pack(side="left")
+        if guess:
+            ttk.Label(line, text=f"‘{guess}’ 같아요", foreground="#245").pack(side="left", padx=6)
+
+        def hide(kind):
+            ids = [r["id"] for r in rows if r["id"] not in excluded]
+            if ids:
+                self.app.lib.ignore_faces(ids, kind)
+                self.after_change()
+
+        ttk.Button(line, text="사진 보기",
+                   command=lambda: self.show_photos({r["photo_id"] for r in rows}, "인물 후보")).pack(side="right")
+        ttk.Button(line, text="얼굴 아님", command=lambda: hide(STRANGER_KINDS[1])).pack(side="right", padx=4)
+        ttk.Button(line, text="모르는 사람", command=lambda: hide(STRANGER_KINDS[0])).pack(side="right")
+        ttk.Label(box, textvariable=count, foreground="#d33").pack(anchor="w")
+
+    def _popup(self, e, items):
+        m = tk.Menu(self, tearoff=False)
+        for label, fn in items:
+            m.add_command(label=label, command=fn)
+        m.tk_popup(e.x_root, e.y_root)
 
     def ask_name(self, title) -> Optional[str]:
         names = [n for _, n, _ in self.app.lib.persons()]
-        dlg = tk.Toplevel(self)
-        dlg.title(title)
-        dlg.transient(self)
-        ttk.Label(dlg, text="이름 (이미 있는 이름을 고르면 그 사람에 더해져요)", padding=(12, 12, 12, 4)).pack(anchor="w")
-        var = tk.StringVar()
-        cb = ttk.Combobox(dlg, textvariable=var, values=names, width=30)
-        cb.pack(padx=12)
-        cb.focus_set()
-        result = {"v": None}
-
-        def ok(e=None):
-            result["v"] = clean_tag(var.get()) or None
-            dlg.destroy()
-
-        b = ttk.Frame(dlg, padding=12)
-        b.pack(anchor="e")
-        ttk.Button(b, text="확인", command=ok).pack(side="left")
-        ttk.Button(b, text="취소", command=dlg.destroy).pack(side="left", padx=(6, 0))
-        cb.bind("<Return>", ok)
-        dlg.grab_set()
-        self.wait_window(dlg)
-        return result["v"]
+        v = ask_string(self.app, self, "name_dialog", title, "이름 (이미 있는 이름을 고르면 그 사람에 더해져요)",
+                       values=names)
+        return clean_tag(v or "") or None
 
     def name_group(self, face_ids):
         if not face_ids:
@@ -1924,6 +2283,55 @@ class PeopleWindow(tk.Toplevel):
         pid = lib.person_id(name)
         lib.set_face_person(face_ids, pid, "confirmed")
         self.after_change()
+
+    def load_hidden(self):
+        self.hidden.clear()
+        inner = self.hidden.inner
+        lib = self.app.lib
+        ttk.Label(inner, wraplength=860, justify="left", padding=(4, 4), text=(
+            "숨긴 얼굴은 인물 후보와 추천에 나오지 않아요. 잘못 숨겼으면 눌러서 고른 뒤 되돌리세요. "
+            "직접 숨긴 얼굴과 닮은 얼굴은 새로 분석할 때도 자동으로 숨겨져요.")).pack(anchor="w")
+        for kind, title in ((STRANGER_KINDS[0], "모르는 사람"), (STRANGER_KINDS[1], "얼굴 아님")):
+            rows = lib.ignored_rows(kind)
+            auto = sum(1 for r in rows if r["ignored_auto"])
+            box = ttk.LabelFrame(inner, padding=6,
+                                 text=f"{title} · {len(rows):,}개" + (f" (비슷해서 자동으로 숨긴 {auto:,}개 포함)" if auto else ""))
+            box.pack(fill="x", padx=4, pady=4)
+            if not rows:
+                ttk.Label(box, text="없어요.", foreground="#666").pack(anchor="w")
+                continue
+            grid = ttk.Frame(box)
+            grid.pack(fill="x")
+            picked: set[int] = set()
+            shown = rows[:200]
+            for i, r in enumerate(shown):
+                lbl = self.face_label(grid, r, cursor="hand2")
+                lbl.grid(row=i // 11, column=i % 11, padx=2, pady=2)
+
+                def toggle(e, fid=r["id"], lbl=lbl, picked=picked):
+                    if fid in picked:
+                        picked.discard(fid)
+                        lbl.configure(background="#ddd", relief="flat")
+                    else:
+                        picked.add(fid)
+                        lbl.configure(background="#2a7", relief="solid")
+
+                lbl.bind("<Button-1>", toggle)
+            if len(rows) > len(shown):
+                ttk.Label(box, text=f"… 외 {len(rows) - len(shown):,}개", foreground="#666").pack(anchor="w")
+            b = ttk.Frame(box)
+            b.pack(anchor="w", pady=(4, 0))
+
+            def restore(ids):
+                if ids:
+                    lib.unignore_faces(list(ids))
+                    self.after_change()
+                    self.load_hidden()
+
+            ttk.Button(b, text="고른 얼굴 되돌리기", command=lambda p=picked: restore(p)).pack(side="left")
+            ttk.Button(b, text="모두 되돌리기", command=lambda rs=rows, t=title: messagebox.askyesno(
+                APP_TITLE, f"‘{t}’로 숨긴 얼굴 {len(rs):,}개를 모두 되돌릴까요?", parent=self)
+                and restore([r["id"] for r in rs])).pack(side="left", padx=4)
 
     def after_change(self):
         faces.refresh_suggestions(self.app.lib, float(self.app.settings["suggest_threshold"]))
@@ -1984,18 +2392,60 @@ class PeopleWindow(tk.Toplevel):
                         lbl.configure(background="#d33", relief="solid")
 
                 lbl.bind("<Button-1>", toggle)
+                lbl.bind("<Double-Button-1>", lambda e, i=i, t=toggle: (t(e), FacePreview(
+                    self, shown, i, no, lambda fid: self._toggle_in(no, wrap, shown, fid), "이 사람 아님")))
             ttk.Button(box, text=f"확인 (표시 안 한 {len(shown):,}개는 ‘{name}’으로)",
                        command=lambda: self.confirm(pid, [r["id"] for r in shown], no)).pack(anchor="w", pady=(6, 0))
-        box = ttk.LabelFrame(inner, text=f"‘{name}’ 얼굴 {len(conf):,}개 (잘못 들어간 얼굴은 눌러서 빼기)", padding=6)
+        box = ttk.LabelFrame(inner, text=f"‘{name}’ 얼굴 {len(conf):,}개", padding=6)
         box.pack(fill="x", padx=4, pady=4)
+        ttk.Label(box, wraplength=640, foreground="#555", justify="left", text=(
+            "잘못 들어간 얼굴은 눌러서 빨간 테두리로 고른 뒤 ‘고른 얼굴 빼기’를 누르세요. "
+            "두 번 누르면 크게 보며 확인할 수 있어요(← → 다음 얼굴, Space 고르기).")).pack(anchor="w")
         wrap = ttk.Frame(box)
         wrap.pack(fill="x")
-        for i, r in enumerate(conf[:96]):
+        picked: set[int] = set()
+        labels: dict[int, tk.Label] = {}
+        out_btn = ttk.Button(box, text="고른 얼굴 빼기", state="disabled",
+                             command=lambda: self.remove_faces(list(picked), pid))
+
+        def pick(fid):
+            if fid in picked:
+                picked.discard(fid)
+            else:
+                picked.add(fid)
+            lbl = labels.get(fid)
+            if lbl is not None and lbl.winfo_exists():
+                on = fid in picked
+                lbl.configure(background="#d33" if on else "#ddd", relief="solid" if on else "flat")
+            out_btn.configure(text=f"고른 얼굴 {len(picked)}개 빼기" if picked else "고른 얼굴 빼기",
+                              state="normal" if picked else "disabled")
+
+        def zoom(i):
+            FacePreview(self, conf, i, picked, pick, "뺄 얼굴로 고르기")
+
+        shown = conf[:96]
+        for i, r in enumerate(shown):
             lbl = self.face_label(wrap, r, cursor="hand2")
             lbl.grid(row=i // 8, column=i % 8, padx=2, pady=2)
-            lbl.bind("<Button-1>", lambda e, fid=r["id"]: self.remove_face(fid, pid))
-        if len(conf) > 96:
-            ttk.Label(box, text=f"… 외 {len(conf) - 96:,}개").pack(anchor="w")
+            labels[r["id"]] = lbl
+            lbl.bind("<Button-1>", lambda e, fid=r["id"]: pick(fid))
+            lbl.bind("<Double-Button-1>", lambda e, i=i, fid=r["id"]: (pick(fid), zoom(i)))
+            lbl.bind("<Button-3>", lambda e, i=i: self._popup(e, [("크게 보기", lambda: zoom(i))]))
+        if len(conf) > len(shown):
+            ttk.Button(box, text=f"… 외 {len(conf) - len(shown):,}개 크게 보며 넘기기",
+                       command=lambda: zoom(len(shown))).pack(anchor="w")
+        out_btn.pack(anchor="w", pady=(6, 0))
+
+    def _toggle_in(self, marked: set, wrap, rows, fid):
+        if fid in marked:
+            marked.discard(fid)
+        else:
+            marked.add(fid)
+        idx = next((k for k, r in enumerate(rows) if r["id"] == fid), None)
+        if idx is not None:
+            for w in wrap.grid_slaves(row=idx // 8, column=idx % 8):
+                on = fid in marked
+                w.configure(background="#d33" if on else "#ddd", relief="solid" if on else "flat")
 
     def confirm(self, pid, face_ids, rejected):
         lib = self.app.lib
@@ -2004,17 +2454,19 @@ class PeopleWindow(tk.Toplevel):
             lib.reject_face(f, pid)
         self.after_change()
 
-    def remove_face(self, fid, pid):
-        if messagebox.askyesno(APP_TITLE, "이 얼굴을 이 인물에서 뺄까요?\n다시 이 인물로 추천하지 않아요.", parent=self):
-            self.app.lib.reject_face(fid, pid)
+    def remove_faces(self, fids, pid):
+        if fids and messagebox.askyesno(APP_TITLE, f"고른 얼굴 {len(fids)}개를 이 인물에서 뺄까요?\n"
+                                                   "다시 이 인물로 추천하지 않고, 인물 후보로 돌아가요.", parent=self):
+            for fid in fids:
+                self.app.lib.reject_face(fid, pid)
             self.after_change()
 
     def rename_person(self):
         p = self.current_person()
         if not p:
             return
-        new = simpledialog.askstring(APP_TITLE, "새 이름 (다른 인물 이름을 쓰면 두 인물이 합쳐져요)",
-                                     initialvalue=p[1], parent=self)
+        new = ask_string(self.app, self, "name_dialog", APP_TITLE, "새 이름 (다른 인물 이름을 쓰면 두 인물이 합쳐져요)",
+                         initial=p[1])
         if new and clean_tag(new):
             self.app.lib.rename_person(p[0], new)
             self.after_change()
