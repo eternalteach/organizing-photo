@@ -17,7 +17,7 @@ from . import paths, vision_model
 
 RELEASE_URL = "https://github.com/eternalteach/organizing-photo/releases/download/model-siglip-i18n-v1/"
 # SHA-256 of siglip.json in that release; set when the model release is made (see .github/workflows/model.yml)
-MANIFEST_SHA256 = "12901f9a5b94d97a249edf21b0f049366e9735ee574c4e2a7a8c8c7bed5dcb97"
+MANIFEST_SHA256 = "7b163a668a5b91cefa07901dacc7a6e045e08d1ed88f2419def3452cc33ebd46"
 FOLDER_NAME = "siglip-so400m-i18n-v1"
 CHUNK = 1 << 20
 
