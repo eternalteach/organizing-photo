@@ -488,3 +488,56 @@ def test_same_server_listed_once(monkeypatch):
     monkeypatch.setattr(remote, "open_udp", lambda *a, **k: Fake())
     found = remote.discover(timeout=0.3)
     assert [f["address"] for f in found] == ["192.168.0.104:47120"]
+
+
+# ------------------------------------------------------------- food and objects on the server
+class FakeVision:
+    cfg = {"logit_scale": 1.0, "logit_bias": 0.0}
+
+    def embed_images(self, images):
+        import numpy as np
+        return np.ones((len(images), 8), dtype=np.float32) / np.sqrt(8)
+
+    def embed_texts(self, texts):
+        import numpy as np
+        return np.stack([np.full(8, len(t), dtype=np.float32) for t in texts])
+
+
+def test_food_and_object_embeddings(server, monkeypatch):
+    client = paired(server)
+    with pytest.raises(remote.RemoteError):  # no model downloaded on the server yet
+        client.embed_image(jpeg_bytes())
+    monkeypatch.setattr(server, "vision", lambda: FakeVision())
+    import numpy as np
+    emb = np.frombuffer(client.embed_image(jpeg_bytes()), dtype=np.float32)
+    assert emb.shape == (8,) and abs(float(np.linalg.norm(emb)) - 1) < 1e-5
+    texts = client.embed_texts(["김치찌개", "바다"])
+    assert [np.frombuffer(t, dtype=np.float32)[0] for t in texts] == [4.0, 2.0]
+    assert server.stats.vision == 1
+    bad = remote.RemoteServer(client.address, client.fingerprint, "wrong-token")
+    with pytest.raises(remote.Unauthorized):
+        bad.embed_image(jpeg_bytes())
+
+
+def test_objects_embedder_falls_back_to_this_pc(server, monkeypatch, tmp_path):
+    """The server goes away in the middle: the rest is done on this PC, nothing is skipped."""
+    import numpy as np
+    from photo_organizer import objects
+    client = paired(server)
+    monkeypatch.setattr(server, "vision", lambda: FakeVision())
+    monkeypatch.setattr(server, "vision_model_id", lambda: "fake@1")
+    paths = []
+    for i in range(4):
+        p = tmp_path / f"{i}.jpg"
+        p.write_bytes(jpeg_bytes())
+        paths.append(str(p))
+    emb = objects.Embedder(None, client, "fake@1")
+    monkeypatch.setattr(emb, "_local", FakeVision())
+    emb.local_folder = "unused"
+    assert emb.server_ok
+    out = emb.images(paths[:2])
+    assert emb.where == "server" and all(o is not None for o in out)
+    server.stop()
+    out = emb.images(paths[2:])
+    assert emb.where == "local" and all(o is not None for o in out)
+    assert emb.counts == {"server": 2, "local": 2}

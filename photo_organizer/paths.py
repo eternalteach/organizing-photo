@@ -90,3 +90,10 @@ def tile_dir() -> Path:
     d = _base("LOCALAPPDATA", ".cache") / "tiles"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def models_dir() -> Path:
+    """Downloaded model files (food and objects): large, so in the local, not the roaming, profile."""
+    d = _base("LOCALAPPDATA", ".cache") / "models"
+    d.mkdir(parents=True, exist_ok=True)
+    return d

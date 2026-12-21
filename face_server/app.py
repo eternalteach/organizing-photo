@@ -160,7 +160,7 @@ def window(args) -> int:
             vis_var.set("받아 둠. 사진정리 프로그램의 음식·사물 분석을 이 PC(그래픽카드)에서 해요.")
             vis_btn.pack_forget()
         else:
-            vis_var.set(dl["msg"] or "아직 없어요. 받으면 음식·사물 분석도 이 PC에서 해요(약 2.5GB, 한 번만).")
+            vis_var.set(dl["msg"] or "아직 없어요. 받으면 음식·사물 분석도 이 PC에서 해요(약 3.1GB, 한 번만).")
             vis_btn.configure(text="모델 받기", state="normal")
 
     def download():
@@ -168,7 +168,7 @@ def window(args) -> int:
             dl["stop"] = True
             vis_btn.configure(text="멈추는 중…", state="disabled")
             return
-        if not messagebox.askyesno(TITLE, "음식·사물 분류 모델(약 2.5GB)을 이 프로그램의 GitHub 릴리스에서 받을까요?\n"
+        if not messagebox.askyesno(TITLE, "음식·사물 분류 모델(약 3.1GB)을 이 프로그램의 GitHub 릴리스에서 받을까요?\n"
                                           "받은 뒤 파일이 맞는지 확인해요. 사진은 보내지 않아요."):
             return
         dl.update(busy=True, stop=False, msg="")

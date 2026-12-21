@@ -7,7 +7,7 @@ this PC or the user's own analysis server.
 
 Files in the model folder (siglip.json lists them with SHA-256):
     vision.onnx      image encoder, float32, output L2-normalised
-    text.onnx        text encoder, int8, output L2-normalised (+ .data when stored apart)
+    text.onnx        text encoder, float16 weights (int8 was not close enough), output L2-normalised
     spiece.model     tokenizer (sentencepiece)
     siglip.json      settings: image size, mean, std, text length, pad id, logit scale and bias
 """
@@ -92,10 +92,13 @@ def preprocess(img: Image.Image, cfg: dict) -> np.ndarray:
     return ((a - mean) / std).transpose(2, 0, 1)
 
 
+def logits(image_emb: np.ndarray, text_emb: np.ndarray, cfg: dict) -> np.ndarray:
+    return image_emb @ text_emb.T * math.exp(float(cfg["logit_scale"])) + float(cfg["logit_bias"])
+
+
 def probabilities(image_emb: np.ndarray, text_emb: np.ndarray, cfg: dict) -> np.ndarray:
     """SigLIP gives each (photo, name) pair its own probability: sigmoid(scale * cos + bias)."""
-    logits = image_emb @ text_emb.T * math.exp(float(cfg["logit_scale"])) + float(cfg["logit_bias"])
-    return 1.0 / (1.0 + np.exp(-logits))
+    return 1.0 / (1.0 + np.exp(-logits(image_emb, text_emb, cfg)))
 
 
 class VisionModel:

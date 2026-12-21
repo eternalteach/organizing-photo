@@ -22,8 +22,13 @@ import numpy as np
 from . import labels as labels_mod
 from . import remote, thumbs, vision_model
 
-FOOD_THRESHOLD = 0.10      # suggest the best dish when its probability is at least this
-OTHER_THRESHOLD = 0.15     # objects and scenes
+# SigLIP's own probabilities for a short name are small even when it is right (a photo of two cats gives
+# "고양이" about 0.002 and every other built-in name below 0.0001), so the program compares the names with
+# each other: the share of a name among all names (softmax of the logits) decides, and the model's own
+# probability only has to clear a small floor so that a photo that matches nothing gets no suggestion.
+FOOD_THRESHOLD = 0.50      # suggest the best dish when its share is at least this
+OTHER_THRESHOLD = 0.30     # objects and scenes
+FLOOR = 0.0005             # the model's own probability must be at least this
 MAX_OTHER = 3
 LEARN_SIMILAR = 0.86       # image-to-image cosine with a confirmed example that counts as "the same kind"
 REJECT_SIMILAR = 0.93      # this close to a rejected example: don't suggest that name again
@@ -188,19 +193,22 @@ def suggest(photo_ids: Sequence[int], E: np.ndarray, label_ids: Sequence[int], k
 
     out = []
     for start in range(0, len(photo_ids), 2048):
-        P = vision_model.probabilities(E[start:start + 2048], T, cfg)
+        L = vision_model.logits(E[start:start + 2048], T, cfg)
+        P = 1.0 / (1.0 + np.exp(-L))
+        S = np.exp(L - L.max(axis=1, keepdims=True))
+        S /= S.sum(axis=1, keepdims=True)
         for r in range(P.shape[0]):
             i = start + r
             pid = photo_ids[i]
             picks: dict[int, float] = {}
-            p = P[r]
+            p, share = P[r], S[r]
             if food.any():
-                j = int(np.argmax(np.where(food, p, -1)))
-                if p[j] >= st.food:
-                    picks[j] = float(p[j])
-            other = np.where(~food & (p >= st.other))[0]
-            for j in other[np.argsort(-p[other])][:MAX_OTHER]:
-                picks[int(j)] = float(p[j])
+                j = int(np.argmax(np.where(food, share, -1)))
+                if share[j] >= st.food and p[j] >= FLOOR:
+                    picks[j] = float(share[j])
+            other = np.where(~food & (share >= st.other) & (p >= FLOOR))[0]
+            for j in other[np.argsort(-share[other])][:MAX_OTHER]:
+                picks[int(j)] = float(share[j])
             for j in np.where(learned[i] >= st.learn)[0]:
                 picks[int(j)] = max(picks.get(int(j), 0.0), float(learned[i, j]))
             for j, score in picks.items():

@@ -7,7 +7,7 @@ program downloads from. It needs torch and transformers, which the program itsel
 
 Checks before it writes anything for upload:
   - the program's own tokenizer (photo_organizer/vision_model.py) gives exactly the original token ids
-  - ONNX Runtime embeddings match PyTorch (image cosine >= 0.999, int8 text cosine >= 0.97)
+  - ONNX Runtime embeddings match PyTorch (image cosine >= 0.999, smaller text encoder cosine >= 0.99)
   - the probabilities for a test photo rank the names the same way as the original
 """
 from __future__ import annotations

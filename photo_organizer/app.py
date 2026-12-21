@@ -1856,7 +1856,7 @@ class App:
         if self.busy.get("model"):
             return
         size = model_store.download_size()
-        size_text = f"약 {size / 1e9:.1f}GB" if size else "약 2.5GB"
+        size_text = f"약 {size / 1e9:.1f}GB" if size else "약 3.1GB"
         if not messagebox.askyesno(APP_TITLE, (
                 f"음식·사물을 찾으려면 모델 파일({size_text})을 한 번 받아야 해요.\n\n"
                 "이 프로그램의 GitHub 릴리스에서 받고, 받은 뒤 파일이 맞는지 확인해요. "
@@ -2271,12 +2271,13 @@ class SettingsDialog(tk.Toplevel):
         row.pack(anchor="w", pady=(4, 0))
         ttk.Label(row, text="음식 기준").pack(side="left")
         self.food_t = tk.DoubleVar(value=float(app.settings.get("food_threshold", objects.FOOD_THRESHOLD)))
-        ttk.Spinbox(row, from_=0.01, to=0.9, increment=0.01, textvariable=self.food_t, width=6).pack(side="left", padx=4)
+        ttk.Spinbox(row, from_=0.05, to=0.95, increment=0.05, textvariable=self.food_t, width=6).pack(side="left", padx=4)
         ttk.Label(row, text="  사물·풍경 기준").pack(side="left")
         self.other_t = tk.DoubleVar(value=float(app.settings.get("other_threshold", objects.OTHER_THRESHOLD)))
-        ttk.Spinbox(row, from_=0.01, to=0.9, increment=0.01, textvariable=self.other_t, width=6).pack(side="left", padx=4)
+        ttk.Spinbox(row, from_=0.05, to=0.95, increment=0.05, textvariable=self.other_t, width=6).pack(side="left", padx=4)
         ttk.Label(f, foreground=P["muted"], wraplength=420, justify="left",
-                  text="낮추면 제안이 많아지고, 높이면 확실한 것만 제안해요. 분석은 이 PC나 분석 서버에서만 해요.").pack(anchor="w")
+                  text="이름끼리 비교한 확실함(0~1)이에요. 낮추면 제안이 많아지고, 높이면 확실한 것만 제안해요. "
+                       "분석은 이 PC나 분석 서버에서만 해요.").pack(anchor="w")
 
         ttk.Label(f, text="인물 분석", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
         self.analysis_mode = tk.StringVar(value=app.settings.get("analysis_mode", analyzers.LOCAL))
@@ -2328,8 +2329,8 @@ class SettingsDialog(tk.Toplevel):
             pass
         try:
             old_t = (app.settings.get("food_threshold"), app.settings.get("other_threshold"))
-            app.settings["food_threshold"] = round(min(0.9, max(0.01, float(self.food_t.get()))), 2)
-            app.settings["other_threshold"] = round(min(0.9, max(0.01, float(self.other_t.get()))), 2)
+            app.settings["food_threshold"] = round(min(0.95, max(0.05, float(self.food_t.get()))), 2)
+            app.settings["other_threshold"] = round(min(0.95, max(0.05, float(self.other_t.get()))), 2)
             if old_t != (app.settings["food_threshold"], app.settings["other_threshold"]):
                 app.root.after(200, app.refresh_object_suggestions)
         except (tk.TclError, ValueError):
