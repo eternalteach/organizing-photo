@@ -48,7 +48,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install transformers==5.27.1 huggingface_hub sentencepiece protobuf onnx \
-            onnxruntime==1.24.4 tokenizers pillow numpy
+            onnxruntime==1.24.4 pillow numpy
 
       - name: Export and check
         run: python tools/export_siglip.py "$RUNNER_TEMP/model"

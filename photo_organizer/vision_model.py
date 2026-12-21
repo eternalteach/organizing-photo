@@ -8,7 +8,7 @@ this PC or the user's own analysis server.
 Files in the model folder (siglip.json lists them with SHA-256):
     vision.onnx      image encoder, float32, output L2-normalised
     text.onnx        text encoder, int8, output L2-normalised (+ .data when stored apart)
-    tokenizer.json   tokenizer (Hugging Face tokenizers format)
+    spiece.model     tokenizer (sentencepiece)
     siglip.json      settings: image size, mean, std, text length, pad id, logit scale and bias
 """
 from __future__ import annotations
@@ -40,36 +40,46 @@ def load_config(folder: str) -> dict:
 
 
 class Tokenizer:
-    """Turns names into the fixed-length token ids the text encoder expects (same as the original)."""
+    """Turns names into the fixed-length token ids the text encoder expects, exactly as the original
+    SigLIP tokenizer does (sentencepiece; the export checks the settings below against it)."""
 
     def __init__(self, folder: str, cfg: dict):
-        from tokenizers import Tokenizer as HfTokenizer
-        self.tok = HfTokenizer.from_file(os.path.join(folder, cfg.get("tokenizer_file", "tokenizer.json")))
-        self.tok.no_padding()
-        self.tok.no_truncation()
+        import sentencepiece as spm
+        self.sp = spm.SentencePieceProcessor(model_file=os.path.join(folder, cfg.get("tokenizer_file", "spiece.model")))
         self.length = int(cfg["text_length"])
         self.pad_id = int(cfg["pad_id"])
-        self.lower = bool(cfg.get("lowercase", False))
-        self.eos_id = cfg.get("eos_id")
-        self.add_special = bool(cfg.get("add_special_tokens", True))
-        self.force_eos = bool(cfg.get("force_eos", False))
+        self.eos_id = int(cfg["eos_id"])
+        self.lower = bool(cfg.get("lowercase", True))
+        self.strip_punct = bool(cfg.get("strip_punctuation", True))
+        self.unk_prefix = bool(cfg.get("unk_prefix", True))
+        self.underline = bool(cfg.get("underline_prefix", False))
 
     def prepare(self, text: str) -> str:
-        text = " ".join(text.split())
-        return text.lower() if self.lower else text
+        if self.lower:
+            text = text.lower()
+        if self.strip_punct:
+            text = text.translate(_PUNCT)
+        return " ".join(text.split())
 
     def ids(self, text: str) -> list[int]:
-        ids = list(self.tok.encode(self.prepare(text), add_special_tokens=self.add_special).ids)
-        if self.force_eos and self.eos_id is not None and (not ids or ids[-1] != self.eos_id):
-            ids.append(int(self.eos_id))
-        if len(ids) > self.length:  # keep the end-of-text token where the original keeps it
-            ids = ids[:self.length]
-            if self.force_eos and self.eos_id is not None:
-                ids[-1] = int(self.eos_id)
+        text = self.prepare(text)
+        if self.underline:
+            text = "\u2581" + text
+        if self.unk_prefix:  # what the original does so that no extra word-start piece appears
+            pieces = self.sp.encode("<unk>" + text, out_type=str)
+            n = len(self.sp.encode("<unk>", out_type=str))
+            pieces = pieces[n:] if len(pieces) >= n else pieces
+            ids = [self.sp.piece_to_id(p) for p in pieces]
+        else:
+            ids = list(self.sp.encode(text))
+        ids = ids[:self.length - 1] + [self.eos_id]
         return ids + [self.pad_id] * (self.length - len(ids))
 
     def batch(self, texts: Sequence[str]) -> np.ndarray:
         return np.array([self.ids(t) for t in texts], dtype=np.int64)
+
+
+_PUNCT = str.maketrans("", "", __import__("string").punctuation)
 
 
 def preprocess(img: Image.Image, cfg: dict) -> np.ndarray:

@@ -177,6 +177,16 @@ class RemoteServer:
     def info(self, timeout: float = INFO_TIMEOUT) -> dict:
         return self._request("GET", f"/{API}/info", timeout=timeout)
 
+    def embed_image(self, jpeg: bytes, timeout: float = ANALYZE_TIMEOUT) -> bytes:
+        """Food and object embedding of one photo (float32 bytes), when the server has that model."""
+        out = self._request("POST", f"/{API}/embed_image", jpeg, "image/jpeg", timeout)
+        return base64.b64decode(out["embedding"])
+
+    def embed_texts(self, texts: list[str], timeout: float = ANALYZE_TIMEOUT) -> list[bytes]:
+        body = json.dumps({"texts": texts[:64]}, ensure_ascii=False).encode("utf-8")
+        out = self._request("POST", f"/{API}/embed_text", body, "application/json", timeout)
+        return [base64.b64decode(e) for e in out["embeddings"]]
+
     def analyze_jpeg(self, jpeg: bytes, timeout: float = ANALYZE_TIMEOUT) -> list[tuple]:
         return decode_faces(self._request("POST", f"/{API}/analyze", jpeg, "image/jpeg", timeout))
 

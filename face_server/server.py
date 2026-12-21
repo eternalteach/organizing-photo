@@ -12,6 +12,7 @@ Security (see docs/DESIGN.md 4.7):
 from __future__ import annotations
 
 import datetime as dt
+import base64
 import hashlib
 import hmac
 import io
@@ -187,6 +188,11 @@ class Stats:
         self.photos = 0
         self.faces = 0
         self.ms = 0.0
+        self.vision = 0
+
+    def add_vision(self):
+        with self.lock:
+            self.vision += 1
 
     def add(self, n_faces: int, ms: float):
         with self.lock:
@@ -258,7 +264,65 @@ class Handler(BaseHTTPRequestHandler):
             return self._pair()
         if self.path == f"/{remote.API}/analyze":
             return self._analyze()
+        if self.path == f"/{remote.API}/embed_image":
+            return self._embed_image()
+        if self.path == f"/{remote.API}/embed_text":
+            return self._embed_text()
         self._send(404, {"error": "not found"})
+
+    # ------------------------------------------------------------- food and objects (when the model is here)
+    def _embed_image(self):
+        if not self._authorized():
+            return
+        vm = self.app.vision()
+        if vm is None:
+            return self._send(503, {"error": "no food and object model on this server"})
+        if not self.headers.get("Content-Type", "").startswith("image/jpeg"):
+            return self._send(415, {"error": "image/jpeg only"})
+        body = self._read_body(remote.MAX_BODY)
+        if body is None:
+            return
+        from PIL import Image
+        try:
+            im = Image.open(io.BytesIO(body))
+            if im.format != "JPEG" or max(im.size) > remote.MAX_SIDE:
+                raise ValueError("bad image")
+        except Exception:
+            return self._send(400, {"error": "not a readable JPEG"})
+        if not self.app.slots.acquire(blocking=False):
+            return self._send(429, {"error": "busy"})
+        try:
+            emb = vm.embed_images([im.convert("RGB")])[0]
+        except Exception:
+            return self._send(500, {"error": "analysis failed"})
+        finally:
+            self.app.slots.release()
+        self.app.stats.add_vision()
+        self.app.notify()
+        self._send(200, {"embedding": base64.b64encode(emb.astype("float32").tobytes()).decode()})
+
+    def _embed_text(self):
+        if not self._authorized():
+            return
+        vm = self.app.vision()
+        if vm is None:
+            return self._send(503, {"error": "no food and object model on this server"})
+        body = self._read_body(64 * 1024)
+        if body is None:
+            return
+        try:
+            texts = [str(t)[:200] for t in json.loads(body.decode("utf-8"))["texts"]][:64]
+        except (ValueError, KeyError, TypeError):
+            return self._send(400, {"error": "bad request"})
+        if not self.app.slots.acquire(blocking=False):
+            return self._send(429, {"error": "busy"})
+        try:
+            emb = vm.embed_texts(texts) if texts else []
+        except Exception:
+            return self._send(500, {"error": "analysis failed"})
+        finally:
+            self.app.slots.release()
+        self._send(200, {"embeddings": [base64.b64encode(e.astype("float32").tobytes()).decode() for e in emb]})
 
     def _pair(self):
         ip = self._client_ip()
@@ -365,11 +429,46 @@ class FaceServer:
         self.discovery = discovery
         self._udp: Optional[socket.socket] = None
         self._threads: list[threading.Thread] = []
+        self._vision = None
+        self._vision_lock = threading.Lock()
+        self.vision_error = ""
+
+    def vision(self):
+        """The food and object model, loaded on first use when it has been downloaded on this PC."""
+        from photo_organizer import model_store, vision_model
+        with self._vision_lock:
+            if self._vision is None and model_store.installed():
+                try:
+                    self._vision = vision_model.VisionModel(model_store.folder())
+                except Exception as e:
+                    self.vision_error = str(e)
+            return self._vision
+
+    def vision_model_id(self) -> Optional[str]:
+        from photo_organizer import model_store, objects, vision_model
+        if not model_store.installed():
+            return None
+        try:
+            return objects.model_id(vision_model.load_config(model_store.folder()))
+        except Exception:
+            return None
 
     def info(self) -> dict:
         return {"server": "OrganizingPhoto Face Server", "version": __version__, "api": remote.API,
                 "name": self.state.config["name"], "model": faces.MODEL_ID,
-                "device": getattr(self.engine, "device", "CPU"), "max_inflight": self.max_inflight}
+                "device": getattr(self.engine, "device", "CPU"), "max_inflight": self.max_inflight,
+                "vision_model": self.vision_model_id(), "vision_cfg": self.vision_scale()}
+
+    def vision_scale(self) -> Optional[dict]:
+        """The two numbers a client needs to turn embeddings into probabilities without the model."""
+        from photo_organizer import model_store, vision_model
+        if not model_store.installed():
+            return None
+        try:
+            cfg = vision_model.load_config(model_store.folder())
+            return {"logit_scale": cfg["logit_scale"], "logit_bias": cfg["logit_bias"]}
+        except Exception:
+            return None
 
     def notify(self) -> None:
         for fn in list(self.listeners):

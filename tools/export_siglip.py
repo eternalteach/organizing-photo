@@ -116,7 +116,7 @@ def main(out: str) -> None:
     rev = model_info(REPO, revision=REVISION).sha
     print("model", REPO, "revision", rev)
     processor = AutoProcessor.from_pretrained(REPO, revision=rev)
-    model = AutoModel.from_pretrained(REPO, revision=rev, torch_dtype=torch.float32).eval()
+    model = AutoModel.from_pretrained(REPO, revision=rev, dtype=torch.float32).eval()
     length = int(model.config.text_config.max_position_embeddings)
     ip = processor.image_processor
     size = ip.size.get("height") or ip.size.get("shortest_edge")
@@ -127,31 +127,31 @@ def main(out: str) -> None:
         "mean": [float(x) for x in ip.image_mean], "std": [float(x) for x in ip.image_std],
         "text_length": length, "logit_scale": float(model.logit_scale.item()),
         "logit_bias": float(model.logit_bias.item()), "vision_file": "vision.onnx", "text_file": "text.onnx",
-        "tokenizer_file": "tokenizer.json",
     }
 
     # ---- tokenizer: find the settings under which our tokenizer gives the original ids
     tok = processor.tokenizer
-    print("tokenizer class", type(tok).__name__, "fast", getattr(tok, "is_fast", False))
-    fast = tok if getattr(tok, "is_fast", False) else AutoTokenizer.from_pretrained(REPO, revision=rev, use_fast=True)
-    fast.backend_tokenizer.save(os.path.join(out, "tokenizer.json"))
+    print("tokenizer class", type(tok).__name__, "lower", getattr(tok, "do_lower_case", None))
+    import shutil
+    shutil.copyfile(tok.vocab_file, os.path.join(out, "spiece.model"))
+    cfg["tokenizer_file"] = "spiece.model"
     official = [processor(text=[t], padding="max_length", max_length=length, truncation=True,
                           return_tensors="np")["input_ids"][0].tolist() for t in TEST_TEXTS]
-    cfg["pad_id"] = int(tok.pad_token_id if tok.pad_token_id is not None else official[0][-1])
-    cfg["eos_id"] = None if tok.eos_token_id is None else int(tok.eos_token_id)
+    cfg["pad_id"] = int(tok.pad_token_id)
+    cfg["eos_id"] = int(tok.eos_token_id)
     chosen = None
-    for lower, special, force in itertools.product((False, True), (True, False), (False, True)):
-        trial = dict(cfg, lowercase=lower, add_special_tokens=special, force_eos=force)
+    for lower, punct, unk, under in itertools.product((True, False), (True, False), (True, False), (False, True)):
+        trial = dict(cfg, lowercase=lower, strip_punctuation=punct, unk_prefix=unk, underline_prefix=under)
         ours = vision_model.Tokenizer(out, trial)
-        bad = [(t, o, ours.ids(t)) for t, o in zip(TEST_TEXTS, official) if ours.ids(t) != o]
-        print(f"tokenizer lower={lower} special={special} force_eos={force}: {len(bad)} differ")
+        bad = [t for t, o in zip(TEST_TEXTS, official) if ours.ids(t) != o]
+        print(f"tokenizer lower={lower} punct={punct} unk_prefix={unk} underline={under}: {len(bad)} differ")
         if not bad:
             chosen = trial
             break
     if chosen is None:
-        ours = vision_model.Tokenizer(out, dict(cfg, lowercase=False, add_special_tokens=True, force_eos=False))
-        for t, o in list(zip(TEST_TEXTS, official))[:5]:
-            print(repr(t[:30]), "\n official", o[:20], "\n ours    ", ours.ids(t)[:20])
+        ours = vision_model.Tokenizer(out, dict(cfg))
+        for t, o in list(zip(TEST_TEXTS, official))[:6]:
+            print(repr(t[:30]), "\n official", o[:16], "\n ours    ", ours.ids(t)[:16])
         raise SystemExit("no tokenizer settings reproduce the original token ids")
     cfg = chosen
 

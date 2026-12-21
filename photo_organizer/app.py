@@ -20,6 +20,8 @@ from PIL import Image, ImageTk
 
 from . import __version__, analyzers, faces, filetags, mapview, organize, paths, remote, scanner, tagsync, thumbs
 from . import trips as trips_mod
+from . import labels as labels_mod
+from . import model_store, objects, vision_model
 from .ui_theme import P
 from . import ui_theme
 from .library import NewerDatabaseError, Library, clean_folder, clean_tag, in_folder
@@ -631,7 +633,18 @@ class TagPanel(ttk.Frame):
         self.hint.pack(anchor="w")
         self.recent = ttk.Frame(self)
         self.recent.pack(anchor="w", fill="x", pady=(4, 0))
+        self.sugg = ttk.Frame(self)
+        self.sugg.pack(anchor="w", fill="x", pady=(6, 0))
         self.set_photos([])
+
+    def _answer(self, label_id: int, name: str, yes: bool):
+        pid = self.ids[0]
+        self.app.lib.answer_labels([(pid, label_id)], "confirmed" if yes else "rejected")
+        if yes:
+            self.app.add_tags([pid], [name])
+        else:
+            self.set_photos(self.ids)
+        self.app.refresh_object_suggestions()
 
     def _fill_values(self):
         typed = self.entry.get().strip().lower()
@@ -647,8 +660,24 @@ class TagPanel(ttk.Frame):
         state = "normal" if ids else "disabled"
         self.entry.configure(state=state)
         self.add_btn.configure(state=state)
-        for c in self.recent.winfo_children():
+        for c in list(self.recent.winfo_children()) + list(self.sugg.winfo_children()):
             c.destroy()
+        if len(ids) == 1:
+            found = self.app.lib.suggestions_for(ids[0])
+            if found:
+                ttk.Label(self.sugg, text="이런 것 같아요 (✓ 맞아요, ✕ 아니에요)", style="Muted.TLabel").pack(anchor="w")
+                line = ttk.Frame(self.sugg)
+                line.pack(anchor="w")
+                for lid, name, _score in found[:6]:
+                    chip = tk.Frame(line, background=P["chip_part"], padx=4, pady=1)
+                    chip.pack(side="left", padx=(0, 4), pady=2)
+                    tk.Label(chip, text=f"{name}?", background=P["chip_part"], foreground=P["text"]).pack(side="left")
+                    ok = tk.Label(chip, text="✓", background=P["chip_part"], foreground=P["ok"], cursor="hand2")
+                    ok.pack(side="left", padx=(4, 0))
+                    ok.bind("<Button-1>", lambda e, lid=lid, name=name: self._answer(lid, name, True))
+                    no = tk.Label(chip, text="✕", background=P["chip_part"], foreground=P["danger"], cursor="hand2")
+                    no.pack(side="left", padx=(4, 0))
+                    no.bind("<Button-1>", lambda e, lid=lid, name=name: self._answer(lid, name, False))
         recent = self.app.settings.get("recent_tags", [])[:6] if ids else []
         if recent:
             ttk.Label(self.recent, text="최근 태그", style="Muted.TLabel").pack(anchor="w")
@@ -839,6 +868,7 @@ class App:
         self.settings.setdefault("group_threshold", faces.DEFAULT_GROUP_THRESHOLD)
         self.settings.setdefault("suggest_threshold", faces.DEFAULT_SUGGEST_THRESHOLD)
         self.lib = Library(db_file or paths.db_path())
+        self.lib.ensure_labels(labels_mod.BUILTIN)
         self.cache_dir = paths.cache_dir()
         self.worker = Worker(root)
         self.filter: dict = {}
@@ -893,6 +923,12 @@ class App:
         p.add_separator()
         p.add_command(label="인물 정보 모두 지우기…", command=self.clear_faces)
         m.add_cascade(label="인물", menu=p)
+        ob = tk.Menu(m, tearoff=False)
+        ob.add_command(label="음식·사물 분석 시작", command=self.analyze_objects)
+        ob.add_command(label="음식·사물 제안 확인…", command=self.open_objects)
+        ob.add_separator()
+        ob.add_command(label="모델 파일 지우기…", command=self.remove_model)
+        m.add_cascade(label="음식·사물", menu=ob)
         v = tk.Menu(m, tearoff=False)
         v.add_command(label="사진 목록", command=lambda: self.center.select(self.grid))
         v.add_command(label="지도", command=lambda: self.center.select(self.map))
@@ -933,6 +969,7 @@ class App:
                   ).pack(side="left")
         ttk.Button(bar, text="⚙", width=3, command=lambda: SettingsDialog(self)).pack(side="right", padx=(4, 0))
         ttk.Button(bar, text="정리…", command=self._organize_menu).pack(side="right")
+        ttk.Button(bar, text="🍽 음식·사물", command=self.open_objects).pack(side="right", padx=(4, 0))
         ttk.Button(bar, text="👤 인물", command=self.open_people).pack(side="right", padx=4)
         ttk.Button(bar, text="🗺 지도", command=self.toggle_map).pack(side="right")
         self.server_var = tk.StringVar()
@@ -1399,7 +1436,7 @@ class App:
     def job_done(self, kind: str):
         if self._job != kind:
             return
-        others = [k for k in ("scan", "faces") if k != kind and self.busy.get(k)]
+        others = [k for k in ("scan", "faces", "objects", "model") if k != kind and self.busy.get(k)]
         if others:
             self._job = others[0]
             return
@@ -1540,9 +1577,12 @@ class App:
             self.refresh_sidebar()
             self.refresh_photos(True)
             if (new or changed) and not stopped() and self.settings.get("auto_analyze", True):
+                then = (lambda: self.analyze_objects(quiet=True)) if self.objects_ready() else None
                 done_n, total = self.lib.face_progress()
                 if done_n < total:
-                    self.analyze_faces()
+                    self.analyze_faces(on_done=then)
+                elif then:
+                    then()
 
         def err(e):
             self.busy["scan"] = False
@@ -1677,6 +1717,195 @@ class App:
             self.lib.clear_faces()
             shutil.rmtree(paths.faces_dir(), ignore_errors=True)  # cached face pictures
             self.refresh_sidebar()
+
+    # ----------------------------------------------------------------- food and objects
+    def vision_cfg(self) -> Optional[dict]:
+        if not model_store.installed():
+            return None
+        try:
+            return vision_model.load_config(model_store.folder())
+        except Exception:
+            return None
+
+    def objects_ready(self) -> bool:
+        """The model is on this PC, or the analysis server has said it has it."""
+        return self.vision_cfg() is not None or bool(self.settings.get("server_vision_model"))
+
+    def objects_model_id(self) -> Optional[str]:
+        cfg = self.vision_cfg()
+        return objects.model_id(cfg) if cfg else self.settings.get("server_vision_model")
+
+    def objects_cfg(self) -> Optional[dict]:
+        """Scale and bias for the probabilities: from the local model, or remembered from the server."""
+        return self.vision_cfg() or self.settings.get("server_vision_cfg")
+
+    def objects_progress(self) -> tuple[int, int]:
+        mid = self.objects_model_id()
+        return self.lib.vis_progress(mid) if mid else (0, self.lib.count_photos())
+
+    def object_settings(self) -> objects.Settings:
+        return objects.Settings(food=float(self.settings.get("food_threshold", objects.FOOD_THRESHOLD)),
+                                other=float(self.settings.get("other_threshold", objects.OTHER_THRESHOLD)))
+
+    def open_objects(self):
+        from .objects_ui import ObjectsWindow
+        if getattr(self, "_objects", None) and self._objects.winfo_exists():
+            self._objects.lift()
+            return
+        self._objects = ObjectsWindow(self)
+
+    def _server_vision(self, server) -> Optional[str]:
+        """Ask the server whether it has the food and object model; remember what it says."""
+        if server is None:
+            return None
+        try:
+            info = server.info()
+        except Exception:
+            return self.settings.get("server_vision_model")
+        mid = info.get("vision_model")
+        self.settings["server_vision_model"] = mid
+        vc = info.get("vision_cfg")
+        if isinstance(vc, dict) and {"logit_scale", "logit_bias"} <= set(vc):
+            self.settings["server_vision_cfg"] = {"logit_scale": float(vc["logit_scale"]),
+                                                  "logit_bias": float(vc["logit_bias"])}
+        return mid
+
+    def analyze_objects(self, on_done=None, quiet: bool = False):
+        if self.busy.get("objects"):
+            return
+        server = self.analysis_server()
+        if self.vision_cfg() is None and not quiet:
+            srv_has = self._server_vision(server) if server else None
+            if not srv_has:
+                self.download_model(then=lambda: self.analyze_objects(on_done))
+                return
+        if not self.objects_ready():
+            return
+        self.busy["objects"] = True
+        self.stop_flags["objects"] = False
+        stopped = lambda: self.stop_flags.get("objects")
+
+        def work():
+            local = model_store.folder() if model_store.installed() else None
+            mid = self.objects_model_id()
+            if server is not None:
+                srv_mid = self._server_vision(server)
+                mid = mid or srv_mid
+            if not mid:
+                raise vision_model.ModelMissing("model")
+            emb = objects.Embedder(local, server, mid)
+            if not emb.available:
+                raise vision_model.ModelMissing("model")
+            cfg = self.objects_cfg()  # this PC's model, or the scale and bias the server reported
+            self.worker.ui(lambda: self.task_var.set("음식·사물 이름 준비 중…"))
+            objects.update_label_embeddings(self.lib, emb, mid)
+
+            def prog(i, n, where):
+                place = "분석 서버에서" if where == "server" else "이 PC에서"
+                self.worker.ui(lambda: (self.task_var.set(f"{place} 음식·사물 분석 중 {i:,}/{n:,}"),
+                                        self.job_progress("objects", i, n)))
+
+            n = objects.analyze(self.lib, emb, mid, prog, stopped)
+            found = objects.refresh_suggestions(self.lib, cfg, mid, self.object_settings()) if cfg else 0
+            return n, found, emb.counts
+
+        def done(res):
+            self.busy["objects"] = False
+            self.job_done("objects")
+            n, found, counts = res
+            head = "음식·사물 분석 멈춤" if stopped() else "음식·사물 분석 끝"
+            self.task_var.set(f"{head}: 새로 {n:,}장, 확인할 제안 {found:,}개")
+            if on_done:
+                on_done()
+
+        def err(e):
+            self.busy["objects"] = False
+            self.job_done("objects")
+            self.task_var.set("")
+            if not quiet:
+                messagebox.showerror(APP_TITLE, f"음식·사물 분석 중 오류가 났어요:\n{e}")
+            if on_done:
+                on_done()
+
+        self.worker.run(work, done, err)
+
+    def refresh_object_suggestions(self, after=None, embed_names: bool = False):
+        """Recompute suggestions after answers or name changes (quick: no photo is read again)."""
+        mid, cfg = self.objects_model_id(), self.objects_cfg()
+        if not mid or not cfg:
+            if after:
+                after()
+            return
+        server = self.analysis_server()
+
+        def work():
+            if embed_names:
+                local = model_store.folder() if model_store.installed() else None
+                objects.update_label_embeddings(self.lib, objects.Embedder(local, server, mid), mid)
+            return objects.refresh_suggestions(self.lib, cfg, mid, self.object_settings())
+
+        def done(n):
+            self.tags.set_photos(self.grid.selected_in_order())
+            if after:
+                after()
+
+        self.worker.run(work, done, lambda e: (messagebox.showerror(APP_TITLE, f"제안을 다시 계산하지 못했어요:\n{e}"),
+                                                after() if after else None))
+
+    def download_model(self, then=None):
+        if self.busy.get("model"):
+            return
+        size = model_store.download_size()
+        size_text = f"약 {size / 1e9:.1f}GB" if size else "약 2.5GB"
+        if not messagebox.askyesno(APP_TITLE, (
+                f"음식·사물을 찾으려면 모델 파일({size_text})을 한 번 받아야 해요.\n\n"
+                "이 프로그램의 GitHub 릴리스에서 받고, 받은 뒤 파일이 맞는지 확인해요. "
+                "사진이나 사진 정보는 보내지 않아요.\n"
+                "분석 서버(Z13)에 모델이 있으면 그 PC에서 분석하고, 이 PC 모델은 서버가 꺼졌을 때 써요.\n\n"
+                "지금 받을까요?")):
+            return
+        self.busy["model"] = True
+        self.stop_flags["model"] = False
+
+        def work():
+            return model_store.download(
+                lambda i, n: self.worker.ui(lambda: (self.task_var.set(f"모델 받는 중 {i / 1e9:.2f}/{n / 1e9:.2f}GB"),
+                                                     self.job_progress("model", i, n))),
+                lambda: self.stop_flags.get("model"))
+
+        def done(_):
+            self.busy["model"] = False
+            self.job_done("model")
+            self.task_var.set("모델을 받았어요")
+            if then:
+                then()
+
+        def err(e):
+            self.busy["model"] = False
+            self.job_done("model")
+            if isinstance(e, model_store.DownloadStopped):
+                self.task_var.set("모델 받기를 멈췄어요. 다시 시작하면 이어서 받아요.")
+                return
+            self.task_var.set("")
+            messagebox.showerror(APP_TITLE, f"모델을 받지 못했어요:\n{e}\n\n다시 시작하면 받은 부분부터 이어서 받아요.")
+
+        self.worker.run(work, done, err)
+
+    def remove_model(self):
+        if not os.path.isdir(model_store.folder()):
+            messagebox.showinfo(APP_TITLE, "이 PC에 받은 모델 파일이 없어요.")
+            return
+        if messagebox.askyesno(APP_TITLE, "이 PC에 받은 음식·사물 모델 파일을 지울까요?\n\n"
+                                          "분석 결과와 붙인 태그는 그대로예요. 다시 쓰려면 다시 받아야 해요."):
+            model_store.remove()
+            self.task_var.set("모델 파일을 지웠어요")
+
+    def show_photo_ids(self, ids: set, label: str):
+        found = self.lib.search("", sort=self.current_sort(), ids=ids)
+        self.filter = {"ids": tuple(found)}
+        self.filter_label = label
+        self.refresh_photos(keep_selection=False)
+        self.root.lift()
 
     # ----------------------------------------------------------------- misc
     def search_help(self):

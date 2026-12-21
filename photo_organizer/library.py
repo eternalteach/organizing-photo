@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS face_rejects(
 # Version of the database layout, kept in SQLite's user_version. To change the layout later, add a step
 # here (old version -> SQL that brings it to the next one) and bump SCHEMA_VERSION. A database made by a
 # newer version of the program is not opened, so it is never changed by an older one.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MIGRATIONS: dict[int, str] = {
     0: "",  # databases from before versioning already have the version 1 layout
     # 1 -> 2: remember which face models made each embedding (this PC and the analysis server must match)
@@ -74,6 +74,20 @@ MIGRATIONS: dict[int, str] = {
     # user's own, kept under the trip's first day
     3: "ALTER TABLE persons ADD COLUMN folder TEXT NOT NULL DEFAULT ''; "
        "CREATE TABLE IF NOT EXISTS trip_names(day TEXT PRIMARY KEY, name TEXT NOT NULL);",
+    # 4 -> 5: food and object names. vis_embed: one image embedding per photo (float16); labels: names the
+    # user can add or hide; label_embed: the text embedding of each name; photo_labels: suggestions and the
+    # user's answers ('suggested', 'confirmed', 'rejected')
+    4: "CREATE TABLE IF NOT EXISTS vis_embed(photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,"
+       " model TEXT NOT NULL, emb BLOB NOT NULL);"
+       "CREATE TABLE IF NOT EXISTS labels(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL COLLATE NOCASE,"
+       " kind TEXT NOT NULL, hint TEXT NOT NULL DEFAULT '', builtin INTEGER NOT NULL DEFAULT 0,"
+       " enabled INTEGER NOT NULL DEFAULT 1);"
+       "CREATE TABLE IF NOT EXISTS label_embed(label_id INTEGER PRIMARY KEY REFERENCES labels(id) ON DELETE CASCADE,"
+       " model TEXT NOT NULL, prompts TEXT NOT NULL, emb BLOB NOT NULL);"
+       "CREATE TABLE IF NOT EXISTS photo_labels(photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,"
+       " label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, score REAL NOT NULL DEFAULT 0,"
+       " status TEXT NOT NULL, PRIMARY KEY(photo_id, label_id));"
+       "CREATE INDEX IF NOT EXISTS ix_photo_labels_label ON photo_labels(label_id, status);",
 }
 
 
@@ -536,6 +550,110 @@ class Library:
         return [Photo(*r) for r in self.q(
             f"SELECT {PHOTO_COLS} FROM photos p WHERE p.missing=0 AND p.taken_at IS NOT NULL"
             " AND p.taken_at<>'' ORDER BY p.taken_at")]
+
+    # ------------------------------------------------------------------ food and objects
+    def ensure_labels(self, builtin: dict[str, list[tuple[str, str]]]) -> None:
+        """Add built-in names that are not there yet (a name the user removed stays removed: hidden)."""
+        with self.tx() as c:
+            for kind, items in builtin.items():
+                for name, hint in items:
+                    c.execute("INSERT OR IGNORE INTO labels(name, kind, hint, builtin) VALUES(?,?,?,1)",
+                              (name, kind, hint))
+
+    def label_rows(self, enabled_only: bool = False) -> list[dict]:
+        sql = ("SELECT l.id, l.name, l.kind, l.hint, l.builtin, l.enabled,"
+               " SUM(pl.status='confirmed'), SUM(pl.status='suggested') FROM labels l"
+               " LEFT JOIN photo_labels pl ON pl.label_id=l.id"
+               + (" WHERE l.enabled=1" if enabled_only else "") + " GROUP BY l.id ORDER BY l.kind, l.name")
+        return [{"id": r[0], "name": r[1], "kind": r[2], "hint": r[3], "builtin": bool(r[4]),
+                 "enabled": bool(r[5]), "confirmed": r[6] or 0, "suggested": r[7] or 0} for r in self.q(sql)]
+
+    def add_label(self, name: str, kind: str, hint: str = "") -> Optional[int]:
+        name = clean_tag(name)
+        if not name:
+            return None
+        with self.tx() as c:
+            c.execute("INSERT OR IGNORE INTO labels(name, kind, hint) VALUES(?,?,?)", (name, kind, hint.strip()))
+            c.execute("UPDATE labels SET enabled=1 WHERE name=? COLLATE NOCASE", (name,))
+            return c.execute("SELECT id FROM labels WHERE name=? COLLATE NOCASE", (name,)).fetchone()[0]
+
+    def update_label(self, label_id: int, hint: Optional[str] = None, enabled: Optional[bool] = None) -> None:
+        with self.tx() as c:
+            if hint is not None:
+                c.execute("UPDATE labels SET hint=? WHERE id=?", (hint.strip(), label_id))
+                c.execute("DELETE FROM label_embed WHERE label_id=?", (label_id,))
+            if enabled is not None:
+                c.execute("UPDATE labels SET enabled=? WHERE id=?", (int(enabled), label_id))
+                if not enabled:
+                    c.execute("DELETE FROM photo_labels WHERE label_id=? AND status='suggested'", (label_id,))
+
+    def delete_label(self, label_id: int) -> None:
+        """A name the user added goes away; a built-in name is only hidden, so it doesn't come back."""
+        with self.tx() as c:
+            row = c.execute("SELECT builtin FROM labels WHERE id=?", (label_id,)).fetchone()
+            if row and row[0]:
+                c.execute("UPDATE labels SET enabled=0 WHERE id=?", (label_id,))
+                c.execute("DELETE FROM photo_labels WHERE label_id=? AND status='suggested'", (label_id,))
+            else:
+                c.execute("DELETE FROM labels WHERE id=?", (label_id,))
+
+    def save_label_embeddings(self, rows: Sequence[tuple[int, str, str, bytes]]) -> None:
+        with self.tx() as c:
+            c.executemany("INSERT OR REPLACE INTO label_embed(label_id, model, prompts, emb) VALUES(?,?,?,?)", rows)
+
+    def label_embeddings(self, model: str) -> dict[int, tuple[str, bytes]]:
+        return {r[0]: (r[1], r[2]) for r in self.q("SELECT label_id, prompts, emb FROM label_embed WHERE model=?",
+                                                    (model,))}
+
+    def photos_without_vis(self, model: str) -> list[tuple[int, str]]:
+        return [(r[0], r[1]) for r in self.q(
+            "SELECT p.id, p.path FROM photos p LEFT JOIN vis_embed v ON v.photo_id=p.id AND v.model=?"
+            " WHERE p.missing=0 AND v.photo_id IS NULL ORDER BY p.taken_at DESC", (model,))]
+
+    def vis_progress(self, model: str) -> tuple[int, int]:
+        r = self.q("SELECT (SELECT COUNT(*) FROM vis_embed v JOIN photos p ON p.id=v.photo_id"
+                   " WHERE v.model=? AND p.missing=0), (SELECT COUNT(*) FROM photos WHERE missing=0)", (model,))[0]
+        return r[0], r[1]
+
+    def save_vis(self, rows: Sequence[tuple[int, str, bytes]]) -> None:
+        with self.tx() as c:
+            c.executemany("INSERT OR REPLACE INTO vis_embed(photo_id, model, emb) VALUES(?,?,?)", rows)
+
+    def vis_rows(self, model: str) -> list[tuple[int, bytes]]:
+        return [(r[0], r[1]) for r in self.q(
+            "SELECT v.photo_id, v.emb FROM vis_embed v JOIN photos p ON p.id=v.photo_id"
+            " WHERE v.model=? AND p.missing=0 AND length(v.emb)>0", (model,))]
+
+    def photo_label_rows(self, status: Optional[str] = None) -> list[tuple[int, int, float, str]]:
+        sql = "SELECT photo_id, label_id, score, status FROM photo_labels"
+        return [tuple(r) for r in (self.q(sql + " WHERE status=?", (status,)) if status else self.q(sql))]
+
+    def replace_suggestions(self, rows: Sequence[tuple[int, int, float]]) -> None:
+        """Drop the old suggestions and store new ones; the user's answers stay."""
+        with self.tx() as c:
+            c.execute("DELETE FROM photo_labels WHERE status='suggested'")
+            c.executemany("INSERT OR IGNORE INTO photo_labels(photo_id, label_id, score, status)"
+                          " VALUES(?,?,?,'suggested')", rows)
+
+    def answer_labels(self, pairs: Sequence[tuple[int, int]], status: str) -> None:
+        """status 'confirmed' (맞아요) or 'rejected' (아니에요) for (photo_id, label_id) pairs."""
+        if status not in ("confirmed", "rejected"):
+            raise ValueError(status)
+        with self.tx() as c:
+            c.executemany("INSERT INTO photo_labels(photo_id, label_id, score, status) VALUES(?,?,0,?)"
+                          " ON CONFLICT(photo_id, label_id) DO UPDATE SET status=excluded.status",
+                          [(p, l, status) for p, l in pairs])
+
+    def suggestions_for(self, photo_id: int) -> list[tuple[int, str, float]]:
+        return [(r[0], r[1], r[2]) for r in self.q(
+            "SELECT l.id, l.name, pl.score FROM photo_labels pl JOIN labels l ON l.id=pl.label_id"
+            " WHERE pl.photo_id=? AND pl.status='suggested' AND l.enabled=1 ORDER BY pl.score DESC", (photo_id,))]
+
+    def clear_vision(self) -> None:
+        with self.tx() as c:
+            c.execute("DELETE FROM vis_embed")
+            c.execute("DELETE FROM label_embed")
+            c.execute("DELETE FROM photo_labels WHERE status='suggested'")
 
     def person_id(self, name: str, create: bool = True) -> Optional[int]:
         name = clean_tag(name)
