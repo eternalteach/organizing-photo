@@ -8,14 +8,10 @@ name: Food and object model
 env:
   MODEL_TAG: model-siglip-i18n-v1
 
+# 직접 실행할 때만 돕니다. 프로그램에 고정한 목록(siglip.json) 해시가 바뀌므로, 이미 있는 릴리스는 덮어쓰지 않습니다.
+# 모델을 바꾸려면 MODEL_TAG 를 새 이름(…-v2)으로 바꾸고, 프로그램의 RELEASE_URL 과 MANIFEST_SHA256 도 함께 바꿉니다.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - tools/export_siglip.py
-      - photo_organizer/vision_model.py
-      - .github/workflows/model.yml
 
 concurrency:
   group: model-export
@@ -77,8 +73,9 @@ jobs:
           mkdir model && cd model
           gh run download "$RUN_ID" --repo "$REPO" -n siglip-model
           ls -la
-          if gh release view "$MODEL_TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$MODEL_TAG" --repo "$REPO" --clobber ./*
+          if gh api "repos/$REPO/releases/tags/$MODEL_TAG" >/dev/null 2>&1; then
+            echo "::error::$MODEL_TAG already exists. Change MODEL_TAG to make a new model release."
+            exit 1
           else
             gh release create "$MODEL_TAG" --repo "$REPO" --latest=false \
               --title "음식·사물 분류 모델 (SigLIP so400m 다국어)" \
