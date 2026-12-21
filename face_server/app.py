@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 
 from photo_organizer import __version__, remote
@@ -141,6 +142,64 @@ def window(args) -> int:
 
     ttk.Button(cl_box, text="등록 해제", command=remove_client).pack(anchor="w", pady=(6, 0))
 
+    # food and object model: this server makes the embeddings for every registered program
+    from photo_organizer import model_store
+    vis_box = ttk.LabelFrame(f, text="음식·사물 분류 모델", padding=10)
+    vis_box.grid(row=9, column=0, columnspan=2, sticky="we", pady=(12, 0))
+    vis_var = tk.StringVar()
+    ttk.Label(vis_box, textvariable=vis_var, foreground=P["muted"], wraplength=380, justify="left").pack(anchor="w")
+    vis_bar = ttk.Progressbar(vis_box, length=300)
+    vis_btn = ttk.Button(vis_box, text="모델 받기")
+    vis_btn.pack(anchor="w", pady=(6, 0))
+    dl = {"busy": False, "stop": False, "msg": ""}
+
+    def show_vis():
+        if dl["busy"]:
+            return
+        if model_store.installed():
+            vis_var.set("받아 둠. 사진정리 프로그램의 음식·사물 분석을 이 PC(그래픽카드)에서 해요.")
+            vis_btn.pack_forget()
+        else:
+            vis_var.set(dl["msg"] or "아직 없어요. 받으면 음식·사물 분석도 이 PC에서 해요(약 2.5GB, 한 번만).")
+            vis_btn.configure(text="모델 받기", state="normal")
+
+    def download():
+        if dl["busy"]:
+            dl["stop"] = True
+            vis_btn.configure(text="멈추는 중…", state="disabled")
+            return
+        if not messagebox.askyesno(TITLE, "음식·사물 분류 모델(약 2.5GB)을 이 프로그램의 GitHub 릴리스에서 받을까요?\n"
+                                          "받은 뒤 파일이 맞는지 확인해요. 사진은 보내지 않아요."):
+            return
+        dl.update(busy=True, stop=False, msg="")
+        vis_bar.pack(anchor="w", pady=(6, 0))
+        vis_btn.configure(text="멈추기")
+
+        def prog(i, n):
+            root.after(0, lambda: (vis_bar.configure(maximum=n, value=i),
+                                   vis_var.set(f"받는 중 {i / 1e9:.2f} / {n / 1e9:.2f}GB")))
+
+        def work():
+            try:
+                model_store.download(prog, lambda: dl["stop"])
+                msg = ""
+            except model_store.DownloadStopped:
+                msg = "멈췄어요. 다시 누르면 이어서 받아요."
+            except Exception as e:
+                msg = f"받지 못했어요: {e}"
+            root.after(0, lambda: finish(msg))
+
+        def finish(msg):
+            dl.update(busy=False, msg=msg)
+            vis_bar.pack_forget()
+            srv.notify()
+            show_vis()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    vis_btn.configure(command=download)
+    show_vis()
+
     auto = tk.BooleanVar(value=autostart_enabled())
     if sys.platform == "win32" and getattr(sys, "frozen", False):
         ttk.Checkbutton(f, text="윈도우를 켤 때 서버도 실행", variable=auto,
@@ -166,7 +225,8 @@ def window(args) -> int:
             dirty["v"] = False
             st = srv.stats
             avg = f", 한 장에 평균 {st.ms / st.photos:.0f}ms" if st.photos else ""
-            stats.set(f"분석한 사진 {st.photos:,}장, 찾은 얼굴 {st.faces:,}개{avg}")
+            vis = f", 음식·사물 {st.vision:,}장" if st.vision else ""
+            stats.set(f"분석한 사진 {st.photos:,}장, 찾은 얼굴 {st.faces:,}개{avg}{vis}")
             fill_clients()
         root.after(1000, tick)
 

@@ -106,6 +106,45 @@ def single_file(path: str) -> None:
         os.replace(tmp, path)
 
 
+def make_text(src: str, dst: str, ids: np.ndarray, ref: np.ndarray) -> str:
+    """The smallest text encoder whose embeddings stay close to the original (cosine >= 0.99)."""
+    import onnx
+    import onnxruntime as ort
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    def cosine(path):
+        sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        out = sess.run(None, {sess.get_inputs()[0].name: ids})[0]
+        out = out / np.linalg.norm(out, axis=1, keepdims=True)
+        return float(np.min(np.sum(out * ref, axis=1)))
+
+    tries = [
+        ("int8-per-channel-matmul", lambda: quantize_dynamic(
+            src, dst, weight_type=QuantType.QInt8, per_channel=True, op_types_to_quantize=["MatMul"],
+            use_external_data_format=True)),
+        ("float16", lambda: _float16(src, dst)),
+    ]
+    for name, make in tries:
+        for f in os.listdir(os.path.dirname(dst)):
+            if f.startswith(os.path.basename(dst)):
+                os.remove(os.path.join(os.path.dirname(dst), f))
+        make()
+        single_file(dst)
+        c = cosine(dst)
+        print(f"text encoder {name}: cosine {c:.5f}, {sum(os.path.getsize(os.path.join(os.path.dirname(dst), f)) for f in os.listdir(os.path.dirname(dst)) if f.startswith(os.path.basename(dst))) / 1e9:.2f} GB")
+        if c >= 0.99:
+            return name
+    raise SystemExit("no small text encoder is close enough to the original")
+
+
+def _float16(src: str, dst: str) -> None:
+    import onnx
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+    m = onnx.load(src, load_external_data=True)
+    m16 = convert_float_to_float16(m, keep_io_types=True, disable_shape_infer=True)
+    onnx.save(m16, dst, save_as_external_data=m16.ByteSize() > 1_900_000_000, location=os.path.basename(dst) + ".data")
+
+
 def main(out: str) -> None:
     from huggingface_hub import model_info
     from transformers import AutoModel, AutoProcessor, AutoTokenizer
@@ -162,10 +201,11 @@ def main(out: str) -> None:
         text_fp32 = os.path.join(work, "text_fp32.onnx")
         export(Text(model), torch.tensor([official[0]], dtype=torch.long), text_fp32, "input_ids")
     single_file(os.path.join(out, "vision.onnx"))
-    from onnxruntime.quantization import QuantType, quantize_dynamic
-    quantize_dynamic(text_fp32, os.path.join(out, "text.onnx"), weight_type=QuantType.QInt8,
-                     use_external_data_format=True)
-    single_file(os.path.join(out, "text.onnx"))
+    with torch.no_grad():
+        check_ids = [official[i] for i in range(len(TEST_TEXTS))]
+        ref_check = Text(model)(torch.tensor(check_ids)).numpy()
+    text_variant = make_text(text_fp32, os.path.join(out, "text.onnx"), np.array(check_ids, dtype=np.int64), ref_check)
+    cfg["text_variant"] = text_variant
     cfg["dim"] = int(model.config.text_config.projection_size
                      if getattr(model.config.text_config, "projection_size", None) else
                      model.config.vision_config.hidden_size)
@@ -197,7 +237,21 @@ def main(out: str) -> None:
     p_ours = vision_model.probabilities(img[:1], lab, cfg)[0]
     for name, a, b in zip(PHOTO_LABELS, p_ref, p_ours):
         print(f"  {name:20s} original {a:.4f}  ours {b:.4f}")
-    if cos_img < 0.999 or cos_txt < 0.97:
+    # what the program's own names and thresholds give for the test photo (to set the default thresholds)
+    from photo_organizer import labels as labels_mod
+    names = [(n, k, h) for k, items in labels_mod.BUILTIN.items() for n, h in items]
+    flat = [t for n, k, h in names for t in labels_mod.prompts(n, k, h)]
+    emb = vm.embed_texts(flat)
+    T, i = [], 0
+    for n, k, h in names:
+        m = len(labels_mod.prompts(n, k, h))
+        v = emb[i:i + m].mean(axis=0)
+        T.append(v / np.linalg.norm(v))
+        i += m
+    probs = vision_model.probabilities(img[:1], np.stack(T), cfg)[0]
+    for j in np.argsort(-probs)[:12]:
+        print(f"  test photo: {names[j][0]:12s} ({names[j][1]}) {probs[j]:.4f}")
+    if cos_img < 0.999 or cos_txt < 0.99:
         raise SystemExit("ONNX results differ from PyTorch")
     if int(np.argmax(p_ref)) != int(np.argmax(p_ours)):
         raise SystemExit("the best name for the test photo differs")

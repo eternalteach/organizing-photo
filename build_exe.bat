@@ -15,6 +15,7 @@ if errorlevel 1 goto fail
   --add-data "photo_organizer\models;photo_organizer\models" ^
   --add-data "photo_organizer\data;photo_organizer\data" ^
   --collect-data sv_ttk ^
+  --collect-binaries onnxruntime ^
   --collect-all pillow_heif ^
   run.pyw
 if errorlevel 1 goto fail

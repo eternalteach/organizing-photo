@@ -95,6 +95,11 @@ def run(out_file: str) -> int:
             if places.index().lookup(33.4996, 126.5312).name != "제주":
                 raise RuntimeError("offline place names missing or wrong")
             lines.append("place names ok")
+            import onnxruntime
+            import sentencepiece  # noqa: F401
+            from . import labels, model_store, objects  # noqa: F401
+            lines.append(f"food and object tools ok (onnxruntime {onnxruntime.__version__}, "
+                         f"{', '.join(onnxruntime.get_available_providers())})")
     except Exception:
         ok = False
         lines.append(traceback.format_exc())

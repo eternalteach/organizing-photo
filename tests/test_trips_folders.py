@@ -5,6 +5,10 @@ from types import SimpleNamespace as P
 import pytest
 
 from photo_organizer import library as L
+
+
+def library_version():
+    return L.SCHEMA_VERSION
 from photo_organizer import organize, places, trips
 
 
@@ -138,7 +142,7 @@ def test_schema_upgrade_from_v3(tmp_path):
     con.commit()
     con.close()
     lib = L.Library(db)
-    assert lib.q("PRAGMA user_version")[0][0] == 4
+    assert lib.q("PRAGMA user_version")[0][0] == library_version()
     assert lib.person_rows()[0][3] == ""
 
 

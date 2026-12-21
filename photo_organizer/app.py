@@ -2266,6 +2266,18 @@ class SettingsDialog(tk.Toplevel):
                   text="집은 사진을 가장 많은 날 찍은 곳으로 정해요. 장소 이름은 프로그램에 든 지명 목록에서 찾고, "
                        "위치 정보를 인터넷으로 보내지 않아요.").pack(anchor="w", padx=(0, 0))
 
+        ttk.Label(f, text="음식·사물 제안", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
+        row = ttk.Frame(f)
+        row.pack(anchor="w", pady=(4, 0))
+        ttk.Label(row, text="음식 기준").pack(side="left")
+        self.food_t = tk.DoubleVar(value=float(app.settings.get("food_threshold", objects.FOOD_THRESHOLD)))
+        ttk.Spinbox(row, from_=0.01, to=0.9, increment=0.01, textvariable=self.food_t, width=6).pack(side="left", padx=4)
+        ttk.Label(row, text="  사물·풍경 기준").pack(side="left")
+        self.other_t = tk.DoubleVar(value=float(app.settings.get("other_threshold", objects.OTHER_THRESHOLD)))
+        ttk.Spinbox(row, from_=0.01, to=0.9, increment=0.01, textvariable=self.other_t, width=6).pack(side="left", padx=4)
+        ttk.Label(f, foreground=P["muted"], wraplength=420, justify="left",
+                  text="낮추면 제안이 많아지고, 높이면 확실한 것만 제안해요. 분석은 이 PC나 분석 서버에서만 해요.").pack(anchor="w")
+
         ttk.Label(f, text="인물 분석", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
         self.analysis_mode = tk.StringVar(value=app.settings.get("analysis_mode", analyzers.LOCAL))
         ttk.Radiobutton(f, value=analyzers.LOCAL, variable=self.analysis_mode,
@@ -2312,6 +2324,14 @@ class SettingsDialog(tk.Toplevel):
         try:
             app.settings["group_threshold"] = round(float(self.group_t.get()), 2)
             app.settings["suggest_threshold"] = round(float(self.sug_t.get()), 2)
+        except (tk.TclError, ValueError):
+            pass
+        try:
+            old_t = (app.settings.get("food_threshold"), app.settings.get("other_threshold"))
+            app.settings["food_threshold"] = round(min(0.9, max(0.01, float(self.food_t.get()))), 2)
+            app.settings["other_threshold"] = round(min(0.9, max(0.01, float(self.other_t.get()))), 2)
+            if old_t != (app.settings["food_threshold"], app.settings["other_threshold"]):
+                app.root.after(200, app.refresh_object_suggestions)
         except (tk.TclError, ValueError):
             pass
         try:

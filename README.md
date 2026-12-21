@@ -87,6 +87,8 @@ main에 코드가 올라갈 때마다 자동으로 새 실행 파일이 만들�
 | 크게 보기에서 태그 | 크게 보기 창 아래 태그 칸, `T`로 입력, 최근 태그 버튼 |
 | 멈추기 | 스캔·인물 분석 중 아래 상태 줄의 [멈추기] |
 | 밝게·어둡게 | ⚙ 설정 → 화면 → 테마 |
+| 음식·사물 | 🍽 음식·사물 → 음식·사물 분석 시작 (처음 한 번 모델 약 2.5GB를 받아요) → 제안 확인에서 맞아요/아니에요 |
+| 음식 이름 더하기 | 🍽 음식·사물 → 이름 목록 → 이름 더하기 |
 | 후보에 이름 붙이기 | 후보 카드의 이름 칸에 입력 후 Enter. 아닌 얼굴은 한 번 눌러 빨간 표시하면 빼고 적용 |
 | 얼굴 크게 확인 | 얼굴 두 번 누르기 또는 오른쪽 클릭 → 크게 보기 (← → 넘기기, Space 빼기 표시) |
 | 모르는 사람·얼굴 아님 숨기기 | 후보 카드의 [모르는 사람] [얼굴 아님]. 닮은 얼굴도 자동으로 숨김. "숨긴 얼굴" 탭에서 되돌리기 |
@@ -122,4 +124,5 @@ python -m venv .venv
 얼굴 모델: OpenCV Zoo의 YuNet(MIT)과 SFace(Apache-2.0)를 `photo_organizer/models/`에 포함합니다.
 지도: OpenStreetMap 지도 타일(© OpenStreetMap contributors)을 받아 프로그램 안에 그립니다.
 화면 테마: sv-ttk(MIT), 끌어 놓기: tkinterdnd2(MIT).
+음식·사물 모델: Google SigLIP so400m 다국어(Apache-2.0)를 ONNX로 바꾼 것(처음 쓸 때 받음).
 여행 이름의 지명: Made with Natural Earth. Free vector and raster map data @ naturalearthdata.com (공개 자료, 프로그램 안에서만 찾음).
