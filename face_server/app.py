@@ -101,7 +101,7 @@ def window(args) -> int:
     ttk.Label(f, text=state.config["name"], font=bold).grid(row=0, column=0, columnspan=2, sticky="w")
     rows = [
         ("주소", ", ".join(f"{a}:{srv.port}" for a in local_addresses()) or f"포트 {srv.port}"),
-        ("장치", engine.device),
+        ("장치", engine.device + (f" — 그래픽카드 오류: {engine.gpu_error[:120]}" if getattr(engine, "gpu_error", "") else "")),
         ("인증서 지문", remote.short_fingerprint(state.fingerprint)),
     ]
     for i, (k, v) in enumerate(rows, 1):
@@ -256,6 +256,8 @@ def selftest(out_file: str) -> int:
 
             eng = OrtFaceEngine("auto")
             lines.append(f"engine ok: {eng.device}")
+            if eng.gpu_error:  # not a failure: the server works on the CPU, but say why the card isn't used
+                lines.append(f"graphics card not used: {eng.gpu_error}")
             assert eng.analyze_image(np.full((480, 640, 3), 128, np.uint8)) == []
             state = ServerState(Path(tmp) / "srv", name="selftest")
             srv = FaceServer(state, eng, host="127.0.0.1", port=0, discovery=False)
@@ -274,9 +276,11 @@ def selftest(out_file: str) -> int:
                 lines.append("analyze ok")
             finally:
                 srv.stop()
-    except Exception:
+    except Exception as e:
         ok = False
         lines.append(traceback.format_exc())
+        from photo_organizer.vision_model import error_text
+        lines.append("message: " + error_text(e))  # readable even when Windows wrote it in Korean
     lines.append("OK" if ok else "FAILED")
     Path(out_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 0 if ok else 1

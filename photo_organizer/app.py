@@ -21,7 +21,7 @@ from PIL import Image, ImageTk
 from . import __version__, analyzers, faces, filetags, mapview, organize, paths, remote, scanner, tagsync, thumbs
 from . import trips as trips_mod
 from . import labels as labels_mod
-from . import model_store, objects, vision_model
+from . import model_store, objects, trash, vision_model
 from .ui_theme import P
 from . import ui_theme
 from .library import NewerDatabaseError, Library, clean_folder, clean_tag, in_folder
@@ -229,6 +229,42 @@ def ask_string(app, parent, key: str, title: str, prompt: str, initial: str = ""
     return result["v"]
 
 
+def ask_delete(app, parent, count: int, folder: str) -> Optional[bool]:
+    """Ask before moving photos to the 삭제함. None = cancelled, otherwise whether to stop asking."""
+    win = tk.Toplevel(parent)
+    win.title("삭제함으로 옮기기")
+    win.transient(parent)
+    win.resizable(False, False)
+    f = ttk.Frame(win, padding=16)
+    f.pack(fill="both", expand=True)
+    what = "이 사진을" if count == 1 else f"사진 {count:,}장을"
+    ttk.Label(f, text=f"{what} 삭제함으로 옮길까요?", font=("", 11, "bold")).pack(anchor="w")
+    ttk.Label(f, wraplength=420, justify="left", text=(
+        "지우지 않고 아래 폴더로 옮겨 둬요. 태그와 인물 정보도 함께 남고, ‘🗑 삭제함’에서 원래 자리로 되돌릴 수 있어요.\n"
+        "정말 지우려면 나중에 탐색기에서 이 폴더의 파일을 지우면 돼요.")).pack(anchor="w", pady=(6, 0))
+    ttk.Label(f, text=folder, foreground=P["muted"], wraplength=420).pack(anchor="w", pady=(6, 0))
+    no_more = tk.BooleanVar(value=False)
+    ttk.Checkbutton(f, variable=no_more, text="다음부터 묻지 않기 (설정에서 다시 켤 수 있어요)").pack(anchor="w", pady=(10, 0))
+    result: list = [None]
+
+    def ok():
+        result[0] = bool(no_more.get())
+        win.destroy()
+
+    btns = ttk.Frame(f)
+    btns.pack(anchor="e", pady=(14, 0))
+    yes = ttk.Button(btns, text="삭제함으로 옮기기", style="Accent.TButton", command=ok)
+    yes.pack(side="left")
+    ttk.Button(btns, text="취소", command=win.destroy).pack(side="left", padx=(6, 0))
+    win.bind("<Return>", lambda e: ok())
+    win.bind("<Escape>", lambda e: win.destroy())
+    remember_place(win, app, "ask_delete", parent=parent)
+    yes.focus_set()
+    win.grab_set()
+    win.wait_window()
+    return result[0]
+
+
 def open_in_explorer(path: str) -> None:
     try:
         if sys.platform == "win32":
@@ -307,6 +343,7 @@ class ThumbGrid(ttk.Frame):
         self.on_open: Callable[[int], None] = lambda pid: None
         self.on_context: Callable[[tk.Event], None] = lambda e: None
         self.on_photos_changed: Callable[[], None] = lambda: None
+        self.on_delete: Callable[[], None] = lambda: None
 
         self.canvas = tk.Canvas(self, background=P["surface"], highlightthickness=0, takefocus=1)
         self.vsb = ttk.Scrollbar(self, orient="vertical", command=self._yview)
@@ -337,6 +374,7 @@ class ThumbGrid(ttk.Frame):
         c.bind("<Return>", lambda e: self.cursor is not None and self.on_open(self.ids[self.cursor]))
         c.bind("<Control-a>", lambda e: self.select_all())
         c.bind("<Escape>", lambda e: self.set_selection([]))
+        c.bind("<Delete>", lambda e: self.selected and self.on_delete())
 
         for _ in range(3):
             threading.Thread(target=self._thumb_worker, daemon=True).start()
@@ -762,12 +800,14 @@ class Viewer(tk.Toplevel):
         self.tag_entry.pack(side="left")
         self.tag_entry.bind("<Return>", lambda e: self.add_tag())
         ttk.Button(tagbar, text="추가", command=self.add_tag).pack(side="left", padx=(4, 12))
+        ttk.Button(tagbar, text="🗑 삭제함으로", command=self.delete_current).pack(side="right")
         self.recent = ttk.Frame(tagbar)
         self.recent.pack(side="left")
         self.bind("<Left>", lambda e: self._key_go(e, -1))
         self.bind("<Right>", lambda e: self._key_go(e, 1))
         self.bind("<KeyPress-t>", lambda e: None if self._typing(e) else (self.tag_entry.focus_set(), "break")[1])
         self.bind("<Escape>", lambda e: self.focus_set() if self._typing(e) else self.destroy())
+        self.bind("<Delete>", lambda e: None if self._typing(e) else self.delete_current())
         self.bind("<Configure>", lambda e: self._resize())
         self._img = None
         self._pil = None
@@ -785,6 +825,22 @@ class Viewer(tk.Toplevel):
     def go(self, d):
         self.i = min(max(self.i + d, 0), len(self.ids) - 1)
         self.show()
+
+    def delete_current(self):
+        """Move this photo to the 삭제함 and show the next one."""
+        pid = self.ids[self.i]
+
+        def after(moved: set):
+            if pid not in moved or not self.winfo_exists():
+                return
+            self.ids = [i for i in self.ids if i != pid]
+            if not self.ids:
+                self.destroy()
+                return
+            self.i = min(self.i, len(self.ids) - 1)
+            self.show()
+
+        self.app.delete_photos([pid], parent=self, after=after)
 
     def _fill_tags(self):
         typed = self.tag_entry.get().strip().lower()
@@ -831,7 +887,7 @@ class Viewer(tk.Toplevel):
         tags = ", ".join(self.app.lib.tags_of(pid))
         people = ", ".join(self.app.lib.persons_in_photo(pid))
         extra = (f"   태그: {tags}" if tags else "") + (f"   인물: {people}" if people else "")
-        self.info.configure(text=f"{self.i + 1}/{len(self.ids)}   {p.taken_at}   {p.filename}{extra}   (← → 넘기기, T 태그, Esc 닫기)")
+        self.info.configure(text=f"{self.i + 1}/{len(self.ids)}   {p.taken_at}   {p.filename}{extra}   (← → 넘기기, T 태그, Del 삭제함으로, Esc 닫기)")
         self.show_tags()
         path = p.path
 
@@ -909,6 +965,8 @@ class App:
         f = tk.Menu(m, tearoff=False)
         f.add_command(label="폴더 추가…", command=self.add_folder)
         f.add_command(label="다시 스캔", command=self.rescan)
+        f.add_separator()
+        f.add_command(label="삭제함…", command=self.open_trash)
         f.add_separator()
         f.add_command(label="끝내기", command=self.quit)
         m.add_cascade(label="파일", menu=f)
@@ -1006,6 +1064,7 @@ class App:
         self.grid.on_open = self.open_viewer
         self.grid.on_context = self._grid_menu
         self.grid.on_photos_changed = self._photos_changed
+        self.grid.on_delete = lambda: self.delete_photos(self.grid.selected_in_order())
         self.center.add(self.grid, text="  사진  ")
         self.map = mapview.MapView(self.center, paths.tile_dir(), online=self.settings.get("map_tiles") is True)
         self.map.on_pick = self._map_pick
@@ -1128,6 +1187,7 @@ class App:
         for cam, n in self.lib.camera_counts():
             add("cameras", f"cam:{cam}", f"{cam or '(알 수 없음)'} ({n:,})", {"camera": cam})
         add("", "located", f"📍 위치 있는 사진 ({self.lib.location_count():,})", {"has_location": True})
+        add("", "trash", f"🗑 삭제함 ({self.lib.trash_count():,})")
         if sel and t.exists(sel[0]):
             t.selection_set(sel[0])
         elif not sel:
@@ -1204,6 +1264,10 @@ class App:
         iid = sel[0]
         if iid == "people_manage":
             self.open_people()
+            return
+        if iid == "trash":
+            self.tree.selection_remove(iid)  # so a second click opens it again
+            self.open_trash()
             return
         if iid in self._tree_filters:
             new = self._tree_filters[iid]
@@ -1359,7 +1423,71 @@ class App:
         m.add_command(label=f"태그 달기… ({n}장)", command=self.tags.focus)
         m.add_command(label=f"선택한 사진 날짜별로 정리… ({n}장)",
                       command=lambda: OrganizeDialog(self, "date", selected_only=True))
+        m.add_separator()
+        m.add_command(label=f"삭제함으로 옮기기… ({n}장)  Del",
+                      command=lambda: self.delete_photos(self.grid.selected_in_order()))
         m.tk_popup(e.x_root, e.y_root)
+
+    # ----------------------------------------------------------------- 삭제함
+    def trash_folder(self) -> str:
+        return self.settings.get("trash_folder") or trash.default_folder()
+
+    def delete_photos(self, ids: list[int], parent=None, after: Optional[Callable[[set], None]] = None):
+        """Move photos to the 삭제함 (never erase them). after gets the ids that were moved."""
+        ids = list(ids)
+        parent = parent or self.root
+        if not ids or self.busy.get("trash"):
+            return
+        folder = self.trash_folder()
+        problem = trash.folder_problem(folder)
+        if problem:
+            messagebox.showwarning(APP_TITLE, f"{problem}\n\n설정에서 삭제함 폴더를 바꿀 수 있어요.", parent=parent)
+            return
+        if self.settings.get("confirm_delete", True):
+            answer = ask_delete(self, parent, len(ids), folder)
+            if answer is None:
+                return
+            if answer:  # "다음부터 묻지 않기"
+                self.settings["confirm_delete"] = False
+                paths.save_settings(self.settings)
+        photos = self.lib.get_photos(ids)
+        self.busy["trash"] = True
+        self.task_var.set(f"삭제함으로 옮기는 중 0/{len(photos):,}")
+
+        def work():
+            return trash.delete(self.lib, photos, folder, progress=lambda i, n: self.worker.ui(
+                lambda: self.task_var.set(f"삭제함으로 옮기는 중 {i:,}/{n:,}")))
+
+        def done(res):
+            self.busy["trash"] = False
+            moved = {it.photo_id for it in res.done}
+            self.task_var.set(f"삭제함으로 옮김: {len(moved):,}장" + (f", 못 옮김 {len(res.failed):,}장" if res.failed else ""))
+            self.refresh_photos(True)
+            self.refresh_sidebar()
+            self.tags.set_photos(self.grid.selected_in_order())
+            problems = res.failed + res.skipped
+            if problems:
+                lines = "\n".join(f"· {os.path.basename(it.src)}: {why}" for it, why in problems[:8])
+                more = f"\n…외 {len(problems) - 8}장" if len(problems) > 8 else ""
+                messagebox.showwarning(APP_TITLE, f"{len(problems):,}장은 옮기지 못했어요. 원본은 그대로 있어요.\n\n{lines}{more}",
+                                       parent=parent if parent.winfo_exists() else self.root)
+            if after:
+                after(moved)
+
+        def error(e):
+            self.busy["trash"] = False
+            self.task_var.set("")
+            messagebox.showerror(APP_TITLE, f"삭제함으로 옮기지 못했어요:\n{e}", parent=self.root)
+
+        self.worker.run(work, done, error)
+
+    def open_trash(self):
+        win = getattr(self, "_trash_win", None)
+        if win is not None and win.winfo_exists():
+            win.refresh()
+            win.lift()
+            return
+        self._trash_win = TrashWindow(self)
 
     # ----------------------------------------------------------------- tags
     def add_tags(self, ids, names):
@@ -1521,6 +1649,7 @@ class App:
         roots = self.lib.roots()
         last_refresh = [time.time()]
         stopped = lambda: self.stop_flags.get("scan")
+        trash_dir = self.trash_folder()
 
         def work():
             new_total = changed_total = 0
@@ -1531,7 +1660,7 @@ class App:
                     continue
                 self.worker.ui(lambda root=root: self.task_var.set(f"찾는 중: {root}"))
                 known = self.lib.known_files(rid)
-                present = list(scanner.iter_photo_files(root))
+                present = list(scanner.iter_photo_files(root, skip=[trash_dir]))
                 present_set = set(present)
                 gone = [v[0] for k, v in known.items() if k not in present_set]
                 if gone:
@@ -1861,7 +1990,7 @@ class App:
                 f"음식·사물을 찾으려면 모델 파일({size_text})을 한 번 받아야 해요.\n\n"
                 "이 프로그램의 GitHub 릴리스에서 받고, 받은 뒤 파일이 맞는지 확인해요. "
                 "사진이나 사진 정보는 보내지 않아요.\n"
-                "분석 서버(Z13)에 모델이 있으면 그 PC에서 분석하고, 이 PC 모델은 서버가 꺼졌을 때 써요.\n\n"
+                "등록한 분석 서버에 모델이 있으면 그 PC에서 분석하고, 이 PC의 모델은 서버가 꺼졌을 때 써요.\n\n"
                 "지금 받을까요?")):
             return
         self.busy["model"] = True
@@ -2210,14 +2339,150 @@ class OrganizeDialog(tk.Toplevel):
 
 
 # =============================================================================== settings
+class TrashWindow(tk.Toplevel):
+    """Photos moved to the 삭제함: move them back, or take them off the list. Nothing is erased here."""
+
+    def __init__(self, app: App):
+        super().__init__(app.root)
+        self.app = app
+        self.title("삭제함")
+        self.geometry("760x460")
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        head = ttk.Frame(f)
+        head.pack(fill="x")
+        self.head = ttk.Label(head, font=("", 11, "bold"))
+        self.head.pack(side="left")
+        ttk.Button(head, text="폴더 열기", command=self.open_folder).pack(side="right")
+        self.where = ttk.Label(f, foreground=P["muted"], wraplength=720, justify="left")
+        self.where.pack(anchor="w", pady=(4, 0))
+        ttk.Label(f, foreground=P["muted"], wraplength=720, justify="left", text=(
+            "여기 있는 사진은 지워진 게 아니라 삭제함 폴더로 옮겨 둔 거예요. 되돌리면 원래 있던 폴더로 다시 옮겨요. "
+            "정말 지우려면 탐색기에서 삭제함 폴더의 파일을 지우면 돼요.")).pack(anchor="w", pady=(2, 8))
+        btns = ttk.Frame(f)
+        btns.pack(side="bottom", fill="x", pady=(10, 0))
+        box = ttk.Frame(f)
+        box.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(box, columns=("name", "from", "when"), show="headings", selectmode="extended")
+        for col, text, w in (("name", "파일 이름", 180), ("from", "원래 있던 곳", 380), ("when", "삭제한 때", 140)):
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=w, anchor="w")
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<Double-Button-1>", lambda e: self.view())
+        self.tree.bind("<Control-a>", lambda e: self.tree.selection_set(self.tree.get_children()))
+        ttk.Button(btns, text="↩ 원래 자리로 되돌리기", style="Accent.TButton", command=self.restore).pack(side="left")
+        ttk.Button(btns, text="크게 보기", command=self.view).pack(side="left", padx=(6, 0))
+        ttk.Button(btns, text="목록에서 빼기…", command=self.forget).pack(side="left", padx=(6, 0))
+        ttk.Button(btns, text="닫기", command=self.destroy).pack(side="right")
+        remember_place(self, app, "trash", size=True)
+        self.rows: dict[str, tuple] = {}
+        self.refresh()
+
+    def refresh(self):
+        folder = self.app.trash_folder()
+        self.where.configure(text=f"삭제함 폴더: {folder}")
+        self.tree.delete(*self.tree.get_children())
+        self.rows = {}
+        for photo, original, when in self.app.lib.trashed():
+            iid = str(photo.id)
+            self.rows[iid] = (photo, original, when)
+            self.tree.insert("", "end", iid=iid, values=(photo.filename, os.path.dirname(original), when))
+        self.head.configure(text=f"삭제함 · {len(self.rows):,}장")
+
+    def _picked(self) -> list[tuple]:
+        return [self.rows[i] for i in self.tree.selection() if i in self.rows]
+
+    def open_folder(self):
+        folder = self.app.trash_folder()
+        if os.path.isdir(folder):
+            try:
+                if sys.platform == "win32":
+                    os.startfile(folder)  # type: ignore[attr-defined]
+                else:
+                    subprocess.Popen(["xdg-open", folder])
+            except OSError:
+                pass
+        else:
+            messagebox.showinfo(APP_TITLE, "아직 삭제함으로 옮긴 사진이 없어서 폴더가 없어요.", parent=self)
+
+    def view(self):
+        rows = self._picked() or [self.rows[i] for i in self.tree.get_children()[:1]]
+        if rows:
+            ids = [int(i) for i in self.tree.get_children()]
+            Viewer(self.app, ids, ids.index(rows[0][0].id))
+
+    def restore(self):
+        rows = self._picked()
+        if not rows:
+            messagebox.showinfo(APP_TITLE, "되돌릴 사진을 골라 주세요. (Ctrl+A: 모두)", parent=self)
+            return
+        if self.app.busy.get("trash"):
+            return
+        self.app.busy["trash"] = True
+        app = self.app
+
+        def done(res):
+            app.busy["trash"] = False
+            app.task_var.set(f"삭제함에서 되돌림: {len(res.done):,}장")
+            app.refresh_photos(True)
+            app.refresh_sidebar()
+            if self.winfo_exists():
+                self.refresh()
+            renamed = [it for it in res.done
+                       if os.path.normcase(it.dst) != os.path.normcase(next(o for p, o, _ in rows if p.id == it.photo_id))]
+            msg = []
+            if renamed:
+                msg.append(f"{len(renamed):,}장은 원래 자리에 같은 이름의 파일이 있어서 이름 뒤에 _1 같은 번호를 붙였어요.")
+            gone = [it for it, why in res.skipped]
+            if gone:
+                msg.append(f"{len(gone):,}장은 삭제함 폴더에 파일이 없어요. 탐색기에서 지웠을 수 있어요. "
+                           "‘목록에서 빼기’로 목록에서 뺄 수 있어요.")
+            if res.failed:
+                lines = "\n".join(f"· {os.path.basename(it.src)}: {why}" for it, why in res.failed[:8])
+                msg.append(f"{len(res.failed):,}장은 옮기지 못했어요.\n{lines}")
+            if msg:
+                messagebox.showinfo(APP_TITLE, "\n\n".join(msg), parent=self if self.winfo_exists() else app.root)
+
+        def error(e):
+            app.busy["trash"] = False
+            messagebox.showerror(APP_TITLE, f"되돌리지 못했어요:\n{e}", parent=app.root)
+
+        app.worker.run(lambda: trash.restore(app.lib, rows), done, error)
+
+    def forget(self):
+        rows = self._picked()
+        if not rows:
+            messagebox.showinfo(APP_TITLE, "목록에서 뺄 사진을 골라 주세요.", parent=self)
+            return
+        if not messagebox.askyesno(APP_TITLE, (
+                f"{len(rows):,}장을 이 프로그램의 목록에서 뺄까요?\n\n"
+                "삭제함 폴더의 파일은 그대로 두고, 이 사진의 태그와 인물 정보만 목록에서 빠져요. "
+                "빼고 나면 이 프로그램에서 되돌릴 수 없어요."), parent=self):
+            return
+        self.app.lib.forget_photos([p.id for p, _, _ in rows])
+        self.refresh()
+        self.app.refresh_sidebar()
+
+
 class SettingsDialog(tk.Toplevel):
     def __init__(self, app: App):
         super().__init__(app.root)
         self.app = app
         self.title("설정")
         self.transient(app.root)
-        self.resizable(False, False)
-        f = ttk.Frame(self, padding=16)
+        self.resizable(False, True)
+        # the settings are taller than a small screen: they scroll, and 저장/취소 stay in view below them
+        bottom = ttk.Frame(self, padding=(16, 8, 16, 14))
+        bottom.pack(side="bottom", fill="x")
+        sf = ScrollFrame(self)
+        sf.pack(fill="both", expand=True)
+        self.bind("<MouseWheel>", sf._wheel)
+        self.bind("<Button-4>", lambda e: sf.canvas.yview_scroll(-3, "units"))
+        self.bind("<Button-5>", lambda e: sf.canvas.yview_scroll(3, "units"))
+        f = ttk.Frame(sf.inner, padding=(16, 16, 16, 4))
         f.pack(fill="both", expand=True)
         ttk.Label(f, text="태그 저장 방식", font=("", 10, "bold")).pack(anchor="w")
         self.storage = tk.StringVar(value=app.settings.get("tag_storage", tagsync.DB_AND_FILE))
@@ -2251,6 +2516,16 @@ class SettingsDialog(tk.Toplevel):
         ttk.Checkbutton(f, variable=self.auto_rescan, text="프로그램을 켤 때 폴더에서 새 사진·바뀐 사진 찾기").pack(anchor="w", pady=(6, 0))
         self.auto_analyze = tk.BooleanVar(value=app.settings.get("auto_analyze", True))
         ttk.Checkbutton(f, variable=self.auto_analyze, text="새 사진을 찾으면 인물 분석도 이어서 하기").pack(anchor="w")
+
+        ttk.Label(f, text="삭제함", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
+        row = ttk.Frame(f)
+        row.pack(anchor="w", fill="x", pady=(4, 0))
+        self.trash_dir = tk.StringVar(value=app.trash_folder())
+        ttk.Label(row, textvariable=self.trash_dir, foreground=P["muted"], wraplength=330).pack(side="left")
+        ttk.Button(row, text="바꾸기…", command=self.pick_trash).pack(side="left", padx=6)
+        self.confirm_delete = tk.BooleanVar(value=app.settings.get("confirm_delete", True))
+        ttk.Checkbutton(f, variable=self.confirm_delete,
+                        text="삭제할 때마다 묻기 (삭제는 이 폴더로 옮기는 거예요)").pack(anchor="w")
 
         ttk.Label(f, text="여행 찾기", font=("", 10, "bold")).pack(anchor="w", pady=(14, 0))
         row = ttk.Frame(f)
@@ -2302,12 +2577,27 @@ class SettingsDialog(tk.Toplevel):
         self.sug_t = tk.DoubleVar(value=float(app.settings["suggest_threshold"]))
         ttk.Spinbox(row, from_=0.25, to=0.8, increment=0.01, textvariable=self.sug_t, width=6).pack(side="left", padx=6)
 
-        btns = ttk.Frame(f)
-        btns.pack(anchor="e", pady=(16, 0))
+        btns = ttk.Frame(bottom)
+        btns.pack(anchor="e")
         ttk.Button(btns, text="저장", command=self.save, style="Accent.TButton").pack(side="left")
         ttk.Button(btns, text="취소", command=self.destroy).pack(side="left", padx=(6, 0))
+        self.update_idletasks()
+        room = self.winfo_screenheight() - bottom.winfo_reqheight() - 140
+        sf.canvas.configure(width=f.winfo_reqwidth(), height=max(300, min(f.winfo_reqheight(), room)))
         remember_place(self, app, "settings")
         self.grab_set()
+
+    def pick_trash(self):
+        d = filedialog.askdirectory(parent=self, title="삭제함으로 쓸 폴더",
+                                    initialdir=os.path.dirname(self.trash_dir.get()) or str(Path.home()))
+        if not d:
+            return
+        d = os.path.abspath(d)
+        problem = trash.folder_problem(d)
+        if problem:
+            messagebox.showwarning(APP_TITLE, problem, parent=self)
+            return
+        self.trash_dir.set(d)
 
     def show_server(self):
         srv = self.app.settings.get("analysis_server") or {}
@@ -2343,6 +2633,9 @@ class SettingsDialog(tk.Toplevel):
         app.settings["tag_storage"] = new
         app.settings["auto_rescan"] = bool(self.auto_rescan.get())
         app.settings["auto_analyze"] = bool(self.auto_analyze.get())
+        app.settings["confirm_delete"] = bool(self.confirm_delete.get())
+        if os.path.normcase(self.trash_dir.get()) != os.path.normcase(trash.default_folder()) or app.settings.get("trash_folder"):
+            app.settings["trash_folder"] = self.trash_dir.get()
         app.settings["theme"] = next((k for k, v in ui_theme.MODES.items() if v == self.theme.get()), "system")
         app.settings["map_tiles"] = bool(self.map_tiles.get())
         app.map.set_online(app.settings["map_tiles"])

@@ -118,20 +118,54 @@ class VisionModel:
             opts.enable_mem_pattern = False
             opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
-        def session(name):
+        self._opts = opts
+        self.gpu_error = ""
+
+        def session(name, provs):
             path = os.path.join(folder, name)
+            if provs[0] == "DmlExecutionProvider":
+                try:  # the faster of two graphics cards (built-in and separate), where ONNX Runtime can tell
+                    return ort.InferenceSession(path, opts, providers=[
+                        ("DmlExecutionProvider", {"performance_preference": "high_performance", "device_filter": "gpu"}),
+                        "CPUExecutionProvider"])
+                except Exception:
+                    pass
             try:
-                return ort.InferenceSession(path, opts, providers=providers)
-            except Exception:
-                if providers[0] == "CPUExecutionProvider":
+                return ort.InferenceSession(path, opts, providers=provs)
+            except Exception as e:
+                if provs[0] == "CPUExecutionProvider":
                     raise
+                self.gpu_error = error_text(e)
                 return ort.InferenceSession(path, opts, providers=["CPUExecutionProvider"])
 
-        self.vision = session(self.cfg.get("vision_file", "vision.onnx"))
-        self.device = "DirectML" if self.vision.get_providers()[0] == "DmlExecutionProvider" else "CPU"
-        self.text = session(self.cfg.get("text_file", "text.onnx")) if text else None
+        self._session = session
+        self._names = (self.cfg.get("vision_file", "vision.onnx"), self.cfg.get("text_file", "text.onnx"))
+        self.vision = session(self._names[0], providers)
+        self.text = session(self._names[1], providers) if text else None
         self.tokenizer = Tokenizer(folder, self.cfg) if text else None
         self._lock = threading.Lock()  # DirectML runs one inference at a time
+        self._set_device()
+
+    def _set_device(self) -> None:
+        self.device = "DirectML" if self.vision.get_providers()[0] == "DmlExecutionProvider" else "CPU"
+
+    def _run(self, which: str, feeds_fn):
+        """Run on the graphics card; if it fails there, move both encoders to the CPU and run again."""
+        sess = getattr(self, which)
+        try:
+            with self._lock:
+                return sess.run(None, feeds_fn(sess))[0]
+        except Exception as e:
+            if sess.get_providers()[0] == "CPUExecutionProvider":
+                raise RuntimeError(error_text(e)) from None
+            self.gpu_error = error_text(e)
+            with self._lock:
+                self.vision = self._session(self._names[0], ["CPUExecutionProvider"])
+                if self.text is not None:
+                    self.text = self._session(self._names[1], ["CPUExecutionProvider"])
+                self._set_device()
+                sess = getattr(self, which)
+                return sess.run(None, feeds_fn(sess))[0]
 
     @property
     def dim(self) -> int:
@@ -139,17 +173,25 @@ class VisionModel:
 
     def embed_images(self, images: Sequence[Image.Image]) -> np.ndarray:
         x = np.stack([preprocess(im, self.cfg) for im in images]).astype(np.float32)
-        with self._lock:
-            out = self.vision.run(None, {self.vision.get_inputs()[0].name: x})[0]
-        return _normalise(out)
+        return _normalise(self._run("vision", lambda s: {s.get_inputs()[0].name: x}))
 
     def embed_texts(self, texts: Sequence[str]) -> np.ndarray:
         if self.text is None:
             raise RuntimeError("text encoder not loaded")
         ids = self.tokenizer.batch(texts)
-        with self._lock:
-            out = self.text.run(None, {self.text.get_inputs()[0].name: ids})[0]
-        return _normalise(out)
+        return _normalise(self._run("text", lambda s: {s.get_inputs()[0].name: ids}))
+
+
+def error_text(e: BaseException) -> str:
+    """An error's message, also when ONNX Runtime passed on a Windows message in the system code page
+    (on Korean Windows that arrives as a UnicodeDecodeError hiding the real message)."""
+    if isinstance(e, UnicodeDecodeError) and isinstance(e.object, (bytes, bytearray)):
+        for enc in ("cp949", "mbcs", "latin-1"):
+            try:
+                return bytes(e.object).decode(enc, errors="replace").strip()
+            except LookupError:
+                continue
+    return f"{type(e).__name__}: {e}"
 
 
 def _normalise(x: np.ndarray) -> np.ndarray:

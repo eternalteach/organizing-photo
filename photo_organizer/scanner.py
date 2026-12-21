@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterable, Iterator, Optional
 
 from PIL import Image
 
@@ -64,11 +64,17 @@ def is_photo(path: str | os.PathLike) -> bool:
     return Path(path).suffix.lower() in PHOTO_EXTS
 
 
-def iter_photo_files(root: str | os.PathLike) -> Iterator[str]:
-    """Yield photo paths under root, recursively, skipping hidden/system folders."""
+def iter_photo_files(root: str | os.PathLike, skip: Iterable[str] = ()) -> Iterator[str]:
+    """Yield photo paths under root, recursively, skipping hidden/system folders and the folders in skip
+    (the 삭제함)."""
+    skip_set = {os.path.normcase(os.path.abspath(s)) for s in skip if s}
     for dirpath, dirnames, filenames in os.walk(root):
+        if os.path.normcase(os.path.abspath(dirpath)) in skip_set:
+            dirnames[:] = []
+            continue
         dirnames[:] = sorted(
             d for d in dirnames if not d.startswith(".") and d.lower() not in SKIP_DIRS
+            and os.path.normcase(os.path.abspath(os.path.join(dirpath, d))) not in skip_set
         )
         for name in sorted(filenames):
             if name.startswith("."):

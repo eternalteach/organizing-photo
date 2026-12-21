@@ -193,6 +193,6 @@ def test_schema_upgrade_from_v4(tmp_path):
     con.commit()
     con.close()
     lib = library.Library(db)
-    assert lib.q("PRAGMA user_version")[0][0] == 5
+    assert lib.q("PRAGMA user_version")[0][0] == library.SCHEMA_VERSION
     lib.ensure_labels(L.BUILTIN)
     assert len(lib.label_rows()) > 150

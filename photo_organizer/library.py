@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -61,7 +62,7 @@ CREATE TABLE IF NOT EXISTS face_rejects(
 # Version of the database layout, kept in SQLite's user_version. To change the layout later, add a step
 # here (old version -> SQL that brings it to the next one) and bump SCHEMA_VERSION. A database made by a
 # newer version of the program is not opened, so it is never changed by an older one.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MIGRATIONS: dict[int, str] = {
     0: "",  # databases from before versioning already have the version 1 layout
     # 1 -> 2: remember which face models made each embedding (this PC and the analysis server must match)
@@ -88,7 +89,14 @@ MIGRATIONS: dict[int, str] = {
        " label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, score REAL NOT NULL DEFAULT 0,"
        " status TEXT NOT NULL, PRIMARY KEY(photo_id, label_id));"
        "CREATE INDEX IF NOT EXISTS ix_photo_labels_label ON photo_labels(label_id, status);",
+    # 5 -> 6: the 삭제함. Deleting a photo moves it to a trash folder; the row stays with missing=2,
+    # deleted_from = where it was (so it can go back) and deleted_at = when
+    5: "ALTER TABLE photos ADD COLUMN deleted_from TEXT; "
+       "ALTER TABLE photos ADD COLUMN deleted_at TEXT;",
 }
+
+# photos.missing: 0 = there, 1 = not found at the last scan, 2 = moved to the 삭제함 by the user
+TRASHED = 2
 
 
 def clean_folder(folder: str) -> str:
@@ -166,10 +174,23 @@ class Library:
         self._con.executescript(SCHEMA)
         while version < SCHEMA_VERSION:
             if MIGRATIONS[version]:
-                self._con.executescript(MIGRATIONS[version])
+                self._migrate(MIGRATIONS[version])
             version += 1
             self._con.execute(f"PRAGMA user_version={int(version)}")
         self._con.commit()
+
+    def _migrate(self, script: str) -> None:
+        """Run one migration. A column it adds that is already there is left alone, so a step that was
+        cut short (or a copy of a newer database marked older) can be finished."""
+        for stmt in script.split(";"):
+            stmt = stmt.strip()
+            if not stmt:
+                continue
+            m = re.match(r"ALTER TABLE (\w+) ADD COLUMN (\w+)", stmt, re.I)
+            if m and m.group(2).lower() in {
+                    r[1].lower() for r in self._con.execute(f"PRAGMA table_info({m.group(1)})")}:
+                continue
+            self._con.execute(stmt)
 
     def close(self) -> None:
         with self._lock:
@@ -227,7 +248,9 @@ class Library:
         the same photo moved: it keeps its tags and faces.
         """
         with self.tx() as c:
-            row = c.execute("SELECT id FROM photos WHERE path=?", (info.path,)).fetchone()
+            row = c.execute("SELECT id, missing FROM photos WHERE path=?", (info.path,)).fetchone()
+            if row and row["missing"] == TRASHED:  # a photo in the 삭제함 stays there
+                return row["id"], False
             vals = (
                 root_id, info.folder, info.filename, info.size, info.mtime, info.taken_at,
                 info.taken_source, info.width, info.height, info.fingerprint, info.camera,
@@ -269,7 +292,7 @@ class Library:
     def mark_missing(self, photo_ids: Iterable[int]) -> None:
         ids = list(photo_ids)
         with self.tx() as c:
-            c.executemany("UPDATE photos SET missing=1 WHERE id=?", [(i,) for i in ids])
+            c.executemany(f"UPDATE photos SET missing=1 WHERE id=? AND missing<>{TRASHED}", [(i,) for i in ids])
 
     def purge_missing(self) -> int:
         with self.tx() as c:
@@ -306,6 +329,39 @@ class Library:
                       " SELECT ?, x, y, w, h, score, embedding, person_id, status FROM faces WHERE photo_id=?",
                       (nid, src_id))
             return nid
+
+    # ------------------------------------------------------------------ 삭제함
+    def mark_trashed(self, photo_id: int, new_path: str) -> None:
+        """The photo was moved to the 삭제함 at new_path. Its tags, faces and names stay with it."""
+        new_path = os.path.abspath(new_path)
+        with self.tx() as c:
+            c.execute(
+                "UPDATE photos SET deleted_from=path, deleted_at=datetime('now','localtime'), path=?, folder=?,"
+                f" filename=?, missing={TRASHED} WHERE id=?",
+                (new_path, os.path.dirname(new_path), os.path.basename(new_path), photo_id))
+
+    def trashed(self) -> list[tuple[Photo, str, str]]:
+        """(photo where it is now, where it came from, when it was deleted), newest first."""
+        return [(Photo(*r[:14]), r[14] or "", r[15] or "") for r in self.q(
+            f"SELECT {PHOTO_COLS}, p.deleted_from, p.deleted_at FROM photos p WHERE p.missing={TRASHED}"
+            " ORDER BY p.deleted_at DESC, p.id DESC")]
+
+    def trash_count(self) -> int:
+        return self.q(f"SELECT COUNT(*) FROM photos WHERE missing={TRASHED}")[0][0]
+
+    def mark_restored(self, photo_id: int, path: str) -> None:
+        """The photo was moved back out of the 삭제함 to path."""
+        path = os.path.abspath(path)
+        with self.tx() as c:
+            c.execute(
+                "UPDATE photos SET path=?, folder=?, filename=?, root_id=COALESCE(?, root_id), missing=0,"
+                " deleted_from=NULL, deleted_at=NULL WHERE id=?",
+                (path, os.path.dirname(path), os.path.basename(path), self.root_for(path), photo_id))
+
+    def forget_photos(self, photo_ids: Iterable[int]) -> None:
+        """Take photos out of the program's list (tags and faces too). Files are not touched."""
+        with self.tx() as c:
+            c.executemany("DELETE FROM photos WHERE id=?", [(i,) for i in photo_ids])
 
     def get_photo(self, photo_id: int) -> Optional[Photo]:
         rows = self.q(f"SELECT {PHOTO_COLS} FROM photos p WHERE p.id=?", (photo_id,))
@@ -504,8 +560,9 @@ class Library:
     def person_rows(self) -> list[tuple[int, str, int, str]]:
         """(id, name, photo count, folder), by folder and then name."""
         return [(r[0], r[1], r[2], r[3]) for r in self.q(
-            "SELECT ps.id, ps.name, COUNT(DISTINCT f.photo_id), ps.folder FROM persons ps"
-            " LEFT JOIN faces f ON f.person_id=ps.id AND f.status='confirmed'"
+            "SELECT ps.id, ps.name, COUNT(DISTINCT CASE WHEN p.missing=0 THEN f.photo_id END), ps.folder"
+            " FROM persons ps LEFT JOIN faces f ON f.person_id=ps.id AND f.status='confirmed'"
+            " LEFT JOIN photos p ON p.id=f.photo_id"
             " GROUP BY ps.id ORDER BY ps.folder COLLATE NOCASE, ps.name COLLATE NOCASE")]
 
     def person_folders(self) -> list[str]:

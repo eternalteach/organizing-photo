@@ -380,7 +380,7 @@ def test_end_to_end_server_result_matches_this_pc(tmp_path):
         srv.stop()
 
 
-# ------------------------------------------------------------- discovery on Windows (bug: 02 PC couldn't find Z13)
+# ------------------------------------------------------------- discovery on Windows (bug: one PC couldn't find the server on another)
 class FlakyUDP:
     """A real UDP socket whose receive first fails the way Windows does after an ICMP 'port unreachable'
     (WSAECONNRESET), then with an oversized packet (WSAEMSGSIZE), before working normally."""
@@ -470,9 +470,9 @@ def test_same_server_listed_once(monkeypatch):
     """A server answers once per broadcast address it receives; list it once, by its network address."""
     import json as _json
     answers = [
-        (_json.dumps({"name": "Z13", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("127.0.0.1", 47121)),
-        (_json.dumps({"name": "Z13", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("192.168.0.104", 47121)),
-        (_json.dumps({"name": "Z13", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("127.0.0.1", 47121)),
+        (_json.dumps({"name": "거실 PC", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("127.0.0.1", 47121)),
+        (_json.dumps({"name": "거실 PC", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("192.168.0.104", 47121)),
+        (_json.dumps({"name": "거실 PC", "port": 47120, "fingerprint": "ab" * 32}).encode(), ("127.0.0.1", 47121)),
     ]
 
     class Fake:
@@ -541,3 +541,33 @@ def test_objects_embedder_falls_back_to_this_pc(server, monkeypatch, tmp_path):
     out = emb.images(paths[2:])
     assert emb.where == "local" and all(o is not None for o in out)
     assert emb.counts == {"server": 2, "local": 2}
+
+
+# ------------------------------------------------------------- graphics card fails on the first photo
+def test_engine_moves_to_cpu_when_graphics_card_fails(monkeypatch):
+    """Korean Windows: ONNX Runtime's DirectML error arrives as a UnicodeDecodeError hiding a cp949 message."""
+    pytest.importorskip("onnxruntime")
+    from face_server import engine as E
+    from photo_organizer.vision_model import error_text
+
+    hidden = UnicodeDecodeError("utf-8", "장치를 찾을 수 없습니다".encode("cp949"), 0, 1, "invalid start byte")
+    assert error_text(hidden) == "장치를 찾을 수 없습니다"
+
+    eng = E.OrtFaceEngine("cpu")
+
+    class Broken:
+        def __init__(self, real):
+            self.real = real
+
+        def get_providers(self):
+            return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+        def run(self, *a, **k):
+            raise hidden
+
+    monkeypatch.setattr(eng, "det", Broken(eng.det))
+    monkeypatch.setattr(eng, "rec", Broken(eng.rec))
+    assert eng.analyze_image(np.full((480, 640, 3), 128, np.uint8)) == []
+    assert eng.det.get_providers()[0] == "CPUExecutionProvider"
+    assert eng.gpu_error == "장치를 찾을 수 없습니다"
+    assert eng.device.startswith("CPU")

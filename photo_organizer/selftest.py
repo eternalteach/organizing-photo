@@ -100,9 +100,11 @@ def run(out_file: str) -> int:
             from . import labels, model_store, objects  # noqa: F401
             lines.append(f"food and object tools ok (onnxruntime {onnxruntime.__version__}, "
                          f"{', '.join(onnxruntime.get_available_providers())})")
-    except Exception:
+    except Exception as e:
         ok = False
         lines.append(traceback.format_exc())
+        from .vision_model import error_text
+        lines.append("message: " + error_text(e))  # readable even when Windows wrote it in Korean
     lines.append("OK" if ok else "FAILED")
     Path(out_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 0 if ok else 1
