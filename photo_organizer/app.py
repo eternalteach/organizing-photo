@@ -3486,6 +3486,9 @@ def main(argv=None):
         from .selftest import run
 
         sys.exit(run(args[1]))
+    if args and args[0] == "--classic":
+        args = args[1:]
+    open_what = args[1] if len(args) >= 2 and args[0] == "--open" else ""
     if sys.platform == "win32":
         try:
             import ctypes
@@ -3494,11 +3497,17 @@ def main(argv=None):
             pass
     root = tk.Tk()
     try:
-        App(root)
+        app = App(root)
     except NewerDatabaseError:
         root.withdraw()
         messagebox.showerror(APP_TITLE, "사진 데이터베이스가 이 프로그램보다 새 버전에서 만들어졌어요.\n"
                                         "데이터를 지키기 위해 열지 않았어요. 최신 버전으로 실행해 주세요.")
         root.destroy()
         return
+    # the new screen sends people here for the parts it doesn't have yet
+    opener = {"people": app.open_people, "objects": app.open_objects, "trash": app.open_trash,
+              "organize": lambda: OrganizeDialog(app, "date"), "settings": lambda: SettingsDialog(app),
+              "trips": lambda: app.center.select(app.map)}.get(open_what)
+    if opener:
+        root.after(800, opener)
     root.mainloop()

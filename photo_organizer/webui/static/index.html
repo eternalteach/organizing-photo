@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>사진정리</title>
+<link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+<div id="app">
+  <nav id="nav" aria-label="메뉴">
+    <div class="brand">
+      <div class="logo"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"></rect><circle cx="9" cy="11" r="2"></circle><path d="M21 17l-5-5-8 7"></path></svg></div>
+      <div class="brand-name">사진정리</div>
+    </div>
+    <div id="nav-items"></div>
+    <div class="grow"></div>
+    <div id="task" class="task" hidden>
+      <div id="task-text" class="task-text"></div>
+      <div class="bar"><div id="task-bar"></div></div>
+      <button id="task-stop" class="link small" hidden>멈추기</button>
+    </div>
+    <button id="classic" class="nav-item quiet" title="지금까지 쓰던 화면으로 열어요">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16v12H4z"></path><path d="M4 10h16"></path></svg>
+      <span>예전 화면</span>
+    </button>
+  </nav>
+
+  <main id="main">
+    <header id="top">
+      <div id="search" class="search">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+        <div id="chips" class="chips"></div>
+        <input id="q" type="text" autocomplete="off" aria-label="검색" placeholder="사람, 태그, 여행, 날짜로 찾기">
+        <div id="hints" class="dropdown" role="listbox" hidden></div>
+      </div>
+      <label class="select-wrap"><span class="sr">정렬</span>
+        <select id="sort"><option value="taken_desc">최신순</option><option value="taken_asc">오래된순</option></select>
+      </label>
+      <div class="seg" role="radiogroup" aria-label="사진 크기">
+        <button data-size="s" aria-label="작게">S</button><button data-size="m" aria-label="보통">M</button><button data-size="l" aria-label="크게">L</button>
+      </div>
+      <button id="add-folder" class="primary">폴더 넣기</button>
+    </header>
+    <div id="summary" class="summary"></div>
+    <div id="scroller" tabindex="0" aria-label="사진 목록">
+      <div id="canvas"></div>
+      <div id="empty" class="empty" hidden></div>
+    </div>
+    <div id="actions" class="actions" role="toolbar" aria-label="고른 사진으로 할 일" hidden>
+      <span id="sel-count" class="sel-count"></span>
+      <button data-act="tag">태그 달기</button>
+      <button data-act="view">크게 보기</button>
+      <button data-act="reveal">탐색기에서 보기</button>
+      <button data-act="organize">정리하기</button>
+      <button data-act="delete" class="danger">삭제함으로</button>
+      <button data-act="clear" class="icon" aria-label="선택 풀기">✕</button>
+    </div>
+  </main>
+
+  <aside id="panel" aria-label="고른 사진 정보"></aside>
+</div>
+
+<div id="viewer" class="viewer" hidden>
+  <img id="viewer-img" alt="">
+  <button class="v-close icon" aria-label="닫기">✕</button>
+  <button class="v-prev" aria-label="이전 사진">‹</button>
+  <button class="v-next" aria-label="다음 사진">›</button>
+  <div class="v-bar"><span id="viewer-text"></span><button id="viewer-del" class="danger">삭제함으로</button></div>
+</div>
+
+<div id="modal" class="modal" hidden><div class="modal-box" role="dialog" aria-modal="true"></div></div>
+<div id="toast" class="toast" hidden></div>
+<div id="drop" class="drop" hidden><div>여기에 놓으면 이 폴더의 사진을 넣어요</div></div>
+<script src="static/app.js"></script>
+</body>
+</html>

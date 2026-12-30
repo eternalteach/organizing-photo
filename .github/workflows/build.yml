@@ -51,7 +51,9 @@ jobs:
           python-version: "3.12"
 
       - name: Install (pinned versions and hashes)
-        run: "python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt"
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-build-ci.txt
+          python -m pip install --require-hashes --only-binary=:all: --no-binary=proxy_tools --no-build-isolation -r requirements-ci.txt
 
       - name: Test
         run: python -m pytest -q
@@ -61,9 +63,11 @@ jobs:
           python -m PyInstaller --noconfirm --clean --windowed --name OrganizingPhoto
           --add-data "photo_organizer\models;photo_organizer\models"
           --add-data "photo_organizer\data;photo_organizer\data"
+          --add-data "photo_organizer\webui\static;photo_organizer\webui\static"
           --collect-data sv_ttk
           --collect-binaries onnxruntime
           --collect-all pillow_heif
+          --collect-all webview
           run.pyw
 
       - name: Build analysis server exe

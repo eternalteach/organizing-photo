@@ -100,6 +100,7 @@ def run(out_file: str) -> int:
             from . import labels, model_store, objects  # noqa: F401
             lines.append(f"food and object tools ok (onnxruntime {onnxruntime.__version__}, "
                          f"{', '.join(onnxruntime.get_available_providers())})")
+            lines.append(_check_new_screen(tmp, photo))
     except Exception as e:
         ok = False
         lines.append(traceback.format_exc())
@@ -108,3 +109,51 @@ def run(out_file: str) -> int:
     lines.append("OK" if ok else "FAILED")
     Path(out_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 0 if ok else 1
+
+
+def _check_new_screen(tmp: Path, photo: Path) -> str:
+    """The new main screen: its files are bundled, its server answers, a thumbnail is made,
+    and the desktop window library loads. A PC without WebView2 is not a failure (the classic
+    screen opens instead), so it is only reported."""
+    import json
+    import urllib.request
+
+    import webview  # noqa: F401
+
+    from .library import Library
+    from .webui import server as ui_server
+    from .webui.backend import Backend
+
+    for name in ("index.html", "app.js", "app.css"):
+        if not (ui_server.STATIC / name).is_file():
+            raise RuntimeError(f"new screen file missing: {name}")
+    lib = Library(tmp / "ui.sqlite")
+    srv = None
+    try:
+        b = Backend(lib, {"tag_storage": "db_only"}, cache_dir=tmp / "ui-thumbs")
+        b.add_paths([str(photo.parent)])
+        for _ in range(100):
+            if not b.busy.get("scan"):
+                break
+            import time
+            time.sleep(0.05)
+        srv = ui_server.UIServer(b).start()
+        page = urllib.request.urlopen(srv.url, timeout=10).read().decode("utf-8")
+        if "app.js" not in page:
+            raise RuntimeError("new screen page wrong")
+        req = urllib.request.Request(srv.url + "api/photos", data=b"{}", headers={"Content-Type": "application/json"})
+        got = json.loads(urllib.request.urlopen(req, timeout=10).read())
+        if len(got["ids"]) != 1:
+            raise RuntimeError(f"new screen photo list wrong: {got}")
+        thumb = urllib.request.urlopen(srv.url + f"t/{got['ids'][0]}", timeout=30).read()
+        if thumb[:2] != b"\xff\xd8":
+            raise RuntimeError("new screen thumbnail wrong")
+    finally:
+        if srv:
+            srv.stop()
+        lib.close()
+    window = "not needed here"
+    if sys.platform == "win32":
+        from .webui.window import webview2_ready
+        window = "WebView2 found" if webview2_ready() else "WebView2 NOT found (classic screen will open)"
+    return f"new screen ok ({window})"

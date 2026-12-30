@@ -14,9 +14,11 @@ if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --name OrganizingPhoto ^
   --add-data "photo_organizer\models;photo_organizer\models" ^
   --add-data "photo_organizer\data;photo_organizer\data" ^
+  --add-data "photo_organizer\webui\static;photo_organizer\webui\static" ^
   --collect-data sv_ttk ^
   --collect-binaries onnxruntime ^
   --collect-all pillow_heif ^
+  --collect-all webview ^
   run.pyw
 if errorlevel 1 goto fail
 echo.
